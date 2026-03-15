@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::env;
 use std::fs;
 use std::fs::File;
 use std::net::{TcpStream as StdTcpStream, UdpSocket as StdUdpSocket};
@@ -7,7 +8,7 @@ use std::process::{Child, Command as ProcessCommand, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, FixedOffset, Utc};
 use clap::{Parser, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
@@ -2336,7 +2337,7 @@ fn load_proxy_fixture_if_needed(scenario: &Scenario) -> Result<Option<ProxyNodeF
         .node_fixture
         .as_deref()
         .context("real_node scenario missing node_fixture")?;
-    let source_fixture = workspace_path("docs/clash-example.yaml");
+    let source_fixture = resolve_proxy_fixture_path()?;
     let contents = fs::read_to_string(&source_fixture)
         .with_context(|| format!("failed to read {}", source_fixture.display()))?;
     let root: serde_yaml::Value = serde_yaml::from_str(&contents)
@@ -2431,6 +2432,38 @@ fn workspace_path(relative: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("..")
         .join(relative)
+}
+
+fn resolve_proxy_fixture_path() -> Result<PathBuf> {
+    if let Some(path) = env::var_os("NEXT_CORE_PROXY_FIXTURE") {
+        let path = PathBuf::from(path);
+        if path.is_file() {
+            return Ok(path);
+        }
+        bail!(
+            "NEXT_CORE_PROXY_FIXTURE points to a missing file: {}",
+            path.display()
+        );
+    }
+    let candidates = [
+        workspace_path("../shared/clash-example.yaml"),
+        workspace_path("../shared/full-clash-example.yaml"),
+        workspace_path("docs/clash-example.yaml"),
+    ];
+    candidates
+        .iter()
+        .find(|path| path.is_file())
+        .cloned()
+        .ok_or_else(|| {
+            anyhow!(
+                "failed to find proxy fixture; set NEXT_CORE_PROXY_FIXTURE or provide one of: {}",
+                candidates
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        })
 }
 
 fn beijing_time(timestamp: DateTime<Utc>) -> DateTime<FixedOffset> {

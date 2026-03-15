@@ -20,7 +20,9 @@ use core_engine::{
 use core_observability::{MetricsBundle, init_logging};
 use core_pipeline::PipelineStage;
 use core_session::TerminationReason;
-use hickory_proto::op::{Message, MessageType, OpCode, Query};
+use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
+use hickory_proto::rr::rdata::A;
+use hickory_proto::rr::{RData, Record};
 use hickory_proto::rr::RecordType;
 use hickory_resolver::Resolver;
 use hickory_resolver::config::{LookupIpStrategy, ResolverConfig, ResolverOpts};
@@ -233,7 +235,7 @@ async fn handle_socks_connection(
         bail!("invalid socks request version");
     }
 
-    let destination = read_destination(&mut stream, header[3]).await?;
+    let destination = engine.restore_fake_ip_destination(&read_destination(&mut stream, header[3]).await?);
     let route = engine.resolve_route(&destination, if header[1] == 3 { "udp" } else { "tcp" });
     let session = engine.begin_session(
         if header[1] == 3 {
@@ -391,6 +393,7 @@ async fn relay_udp_with_lazy_transport(
                     continue;
                 }
                 let (destination, payload) = parse_socks5_udp_packet(&client_buffer[..size])?;
+                let destination = engine.restore_fake_ip_destination(&destination);
                 let needs_new_transport = upstream_destination.as_ref() != Some(&destination);
                 if needs_new_transport {
                     let route = engine.resolve_route(&destination, "udp");
@@ -461,6 +464,7 @@ async fn relay_udp_with_transport(
                     continue;
                 }
                 let (destination, payload) = parse_socks5_udp_packet(&client_buffer[..size])?;
+                let destination = engine.restore_fake_ip_destination(&destination);
                 transport.send_to(&destination, payload).await?;
                 engine.metrics.record_pipeline(PipelineStage::Forward, "udp", &session.route_decision, &session.upstream_mode, payload.len() as u64, 0.1, None);
                 engine.metrics.record_flow_bytes("udp", "ingress", &session.route_decision, &session.upstream_mode, payload.len() as u64);
@@ -571,7 +575,11 @@ async fn handle_dns_request(
         }
     }
 
-    let response = exchange_dns_packet(&engine, &packet).await?;
+    let response = maybe_apply_fake_ip_response(
+        &engine,
+        &packet,
+        &exchange_dns_packet(&engine, &packet).await?,
+    )?;
     socket.send_to(&response, peer).await?;
 
     if engine.config.dns.cache {
@@ -635,6 +643,41 @@ async fn exchange_dns_packet(engine: &EngineState, packet: &[u8]) -> Result<Vec<
         }
     }
     Err(last_error.unwrap_or_else(|| anyhow!("dns resolution failed")))
+}
+
+fn maybe_apply_fake_ip_response(
+    engine: &EngineState,
+    request_packet: &[u8],
+    response_packet: &[u8],
+) -> Result<Vec<u8>> {
+    if !engine.config.dns.fake_ip.enabled {
+        return Ok(response_packet.to_vec());
+    }
+    let request = Message::from_vec(request_packet).context("invalid dns request")?;
+    let query = match request.queries().first() {
+        Some(query) if query.query_type() == RecordType::A => query.clone(),
+        _ => return Ok(response_packet.to_vec()),
+    };
+    let domain = query.name().to_utf8();
+    let Some(fake_ip) = engine.lookup_or_allocate_fake_ip(&domain) else {
+        return Ok(response_packet.to_vec());
+    };
+
+    let mut response = Message::from_vec(response_packet).context("invalid dns response")?;
+    if response.response_code() != ResponseCode::NoError {
+        return Ok(response_packet.to_vec());
+    }
+    let answer_name = query.name().clone();
+    let ttl = dns_ttl_seconds(response_packet)
+        .unwrap_or(engine.config.dns.ttl_seconds.unwrap_or(30))
+        .min(u64::from(u32::MAX)) as u32;
+    response.answers_mut().retain(|record| {
+        !(record.record_type() == RecordType::A && record.name() == &answer_name)
+    });
+    response
+        .answers_mut()
+        .push(Record::from_rdata(answer_name, ttl, RData::A(A(fake_ip))));
+    response.to_vec().map_err(Into::into)
 }
 
 async fn exchange_dns_via_udp(
@@ -1224,6 +1267,9 @@ fn decode_chunked_body(buffer: &[u8]) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::Ipv4Addr;
+
+    use hickory_proto::rr::Name;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[tokio::test]
@@ -1290,5 +1336,55 @@ mod tests {
         let mut response = Vec::new();
         client.read_to_end(&mut response).await.expect("read");
         assert_eq!(response, b"ping");
+    }
+
+    #[test]
+    fn fake_ip_rewrites_a_answer_and_keeps_query_id() {
+        let metrics = Arc::new(MetricsBundle::new("rust-core", "fake-ip-rewrite").expect("metrics"));
+        let engine = Arc::new(EngineState::new(
+            CoreConfig {
+                dns: core_engine::DnsConfig {
+                    fake_ip: core_engine::DnsFakeIpConfig {
+                        enabled: true,
+                        range: Some("198.18.0.0/15".to_string()),
+                    },
+                    ..CoreConfig::default().dns
+                },
+                ..CoreConfig::default()
+            },
+            metrics,
+        ));
+
+        let name = Name::from_ascii("example.com.").expect("dns name");
+        let mut request = Message::new();
+        request.set_id(7);
+        request.add_query(Query::query(name.clone(), RecordType::A));
+
+        let mut response = Message::new();
+        response.set_id(7);
+        response.set_message_type(MessageType::Response);
+        response.set_op_code(OpCode::Query);
+        response.add_query(Query::query(name.clone(), RecordType::A));
+        response.add_answer(Record::from_rdata(
+            name,
+            60,
+            RData::A(A(Ipv4Addr::new(93, 184, 216, 34))),
+        ));
+
+        let rewritten = maybe_apply_fake_ip_response(
+            &engine,
+            &request.to_vec().expect("request bytes"),
+            &response.to_vec().expect("response bytes"),
+        )
+        .expect("rewrite response");
+        let rewritten = Message::from_vec(&rewritten).expect("parse rewritten response");
+
+        assert_eq!(rewritten.id(), 7);
+        assert_eq!(rewritten.answers().len(), 1);
+        let fake_ip = match rewritten.answers()[0].data() {
+            RData::A(ip) => ip.0,
+            other => panic!("unexpected answer data: {other:?}"),
+        };
+        assert!(fake_ip.octets()[0] == 198 && fake_ip.octets()[1] == 18);
     }
 }

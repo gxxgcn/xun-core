@@ -127,6 +127,8 @@ Primary outputs:
   [benchmark-suite-report.json](/Users/aidan/dev/app/next-core/results/benchmark-suite-report.json)
 - Viewer:
   [report-viewer.html](/Users/aidan/dev/app/next-core/viewer/report-viewer.html)
+- Test methodology:
+  [testing-methodology.md](/Users/aidan/dev/app/next-core/docs/testing-methodology.md)
 
 The viewer currently surfaces:
 - baseline origin

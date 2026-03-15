@@ -392,6 +392,17 @@ pub struct EngineState {
     pub metrics: Arc<MetricsBundle>,
     pub sessions: Arc<Mutex<SessionRegistry>>,
     pub dns_cache: Arc<Mutex<HashMap<String, CachedDnsResponse>>>,
+    fake_ip_state: Arc<Mutex<FakeIpState>>,
+}
+
+#[derive(Debug, Default)]
+struct FakeIpState {
+    enabled: bool,
+    range_start: u32,
+    range_size: u32,
+    next_offset: u32,
+    forward: HashMap<String, Ipv4Addr>,
+    reverse: HashMap<Ipv4Addr, String>,
 }
 
 impl EngineState {
@@ -402,11 +413,13 @@ impl EngineState {
                 "TUN mode requested; interface management is scaffolded but packet forwarding is not enabled yet"
             );
         }
+        let fake_ip_state = FakeIpState::from_config(&config.dns.fake_ip);
         Self {
             config,
             metrics,
             sessions: Arc::new(Mutex::new(SessionRegistry::default())),
             dns_cache: Arc::new(Mutex::new(HashMap::new())),
+            fake_ip_state: Arc::new(Mutex::new(fake_ip_state)),
         }
     }
 
@@ -473,9 +486,10 @@ impl EngineState {
             .set_active_sessions(registry.snapshot().active_sessions);
     }
 
-    pub fn resolve_route(&self, destination: &Destination, _protocol: &str) -> ResolvedRoute {
+    pub fn resolve_route(&self, destination: &Destination, protocol: &str) -> ResolvedRoute {
+        let destination = self.restore_fake_ip_destination(destination);
         for rule in &self.config.routes {
-            if route_rule_matches(rule, destination) {
+            if route_rule_matches(rule, &destination, protocol) {
                 return resolved_route_for_rule(&self.config.upstream, rule);
             }
         }
@@ -485,13 +499,156 @@ impl EngineState {
             upstream: self.config.upstream.clone(),
         }
     }
+
+    pub fn restore_fake_ip_destination(&self, destination: &Destination) -> Destination {
+        let host = destination
+            .host
+            .parse::<Ipv4Addr>()
+            .ok()
+            .and_then(|ip| {
+                self.fake_ip_state
+                    .lock()
+                    .expect("fake ip state lock")
+                    .reverse
+                    .get(&ip)
+                    .cloned()
+            })
+            .unwrap_or_else(|| destination.host.clone());
+        Destination {
+            host,
+            port: destination.port,
+        }
+    }
+
+    pub fn lookup_or_allocate_fake_ip(&self, domain: &str) -> Option<Ipv4Addr> {
+        let normalized = normalize_fake_ip_domain(domain)?;
+        let mut state = self.fake_ip_state.lock().expect("fake ip state lock");
+        state.lookup_or_allocate(&normalized)
+    }
 }
 
-fn route_rule_matches(rule: &RouteRule, destination: &Destination) -> bool {
-    let matcher = rule.r#match.trim().to_ascii_lowercase();
-    if matcher == "match-all" || matcher == "match" {
+impl FakeIpState {
+    fn from_config(config: &DnsFakeIpConfig) -> Self {
+        if !config.enabled {
+            return Self::default();
+        }
+        let (range_start, prefix_len) =
+            parse_ipv4_cidr(config.range.as_deref().unwrap_or("198.18.0.0/15"))
+                .unwrap_or((u32::from(Ipv4Addr::new(198, 18, 0, 0)), 15));
+        let host_bits = 32u32.saturating_sub(u32::from(prefix_len));
+        let range_size = if host_bits == 0 {
+            1
+        } else {
+            1u32.checked_shl(host_bits).unwrap_or(1)
+        };
+        Self {
+            enabled: true,
+            range_start,
+            range_size: range_size.max(2),
+            next_offset: 1,
+            forward: HashMap::new(),
+            reverse: HashMap::new(),
+        }
+    }
+
+    fn lookup_or_allocate(&mut self, domain: &str) -> Option<Ipv4Addr> {
+        if !self.enabled {
+            return None;
+        }
+        if let Some(ip) = self.forward.get(domain) {
+            return Some(*ip);
+        }
+        let capacity = self.range_size.saturating_sub(2);
+        if capacity == 0 {
+            return None;
+        }
+        for _ in 0..capacity {
+            let offset = self.next_offset;
+            self.next_offset += 1;
+            if self.next_offset >= self.range_size.saturating_sub(1) {
+                self.next_offset = 1;
+            }
+            let ip = Ipv4Addr::from(self.range_start.saturating_add(offset));
+            if self.reverse.contains_key(&ip) {
+                continue;
+            }
+            self.forward.insert(domain.to_string(), ip);
+            self.reverse.insert(ip, domain.to_string());
+            return Some(ip);
+        }
+        None
+    }
+}
+
+fn route_rule_matches(rule: &RouteRule, destination: &Destination, protocol: &str) -> bool {
+    let matcher = rule.r#match.trim();
+    if matcher.eq_ignore_ascii_case("match-all") || matcher.eq_ignore_ascii_case("match") {
         return true;
     }
+    parse_route_predicates(matcher)
+        .map(|predicates| {
+            predicates
+                .iter()
+                .all(|predicate| route_predicate_matches(predicate, destination, protocol))
+        })
+        .unwrap_or_else(|| route_legacy_matcher_matches(matcher, destination, protocol))
+}
+
+fn parse_route_predicates(matcher: &str) -> Option<Vec<String>> {
+    let predicates = matcher
+        .split([',', ';'])
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
+    predicates
+        .iter()
+        .all(|predicate| predicate.contains('='))
+        .then_some(predicates)
+}
+
+fn route_predicate_matches(predicate: &str, destination: &Destination, protocol: &str) -> bool {
+    let Some((key, raw_value)) = predicate.split_once('=') else {
+        return false;
+    };
+    let key = key.trim().to_ascii_lowercase();
+    let value = raw_value.trim();
+    match key.as_str() {
+        "match" => value.eq_ignore_ascii_case("all"),
+        "protocol" | "network" => protocol.eq_ignore_ascii_case(value),
+        "domain" => destination.host.eq_ignore_ascii_case(value),
+        "domain_suffix" => destination
+            .host
+            .to_ascii_lowercase()
+            .ends_with(&value.to_ascii_lowercase()),
+        "domain_keyword" => destination
+            .host
+            .to_ascii_lowercase()
+            .contains(&value.to_ascii_lowercase()),
+        "port" => value.parse::<u16>().ok() == Some(destination.port),
+        "port_range" => match value.split_once('-') {
+            Some((start, end)) => match (start.parse::<u16>(), end.parse::<u16>()) {
+                (Ok(start), Ok(end)) => (start..=end).contains(&destination.port),
+                _ => false,
+            },
+            None => false,
+        },
+        "ip" => destination.host == value,
+        "ip_cidr" => destination
+            .host
+            .parse::<IpAddr>()
+            .ok()
+            .is_some_and(|ip| ip_in_cidr(ip, value)),
+        _ => false,
+    }
+}
+
+fn route_legacy_matcher_matches(
+    matcher: &str,
+    destination: &Destination,
+    protocol: &str,
+) -> bool {
+    let matcher = matcher.trim().to_ascii_lowercase();
     if let Some(value) = matcher.strip_prefix("domain-suffix:") {
         return destination.host.to_ascii_lowercase().ends_with(value);
     }
@@ -501,7 +658,56 @@ fn route_rule_matches(rule: &RouteRule, destination: &Destination) -> bool {
     if let Some(value) = matcher.strip_prefix("port:") {
         return value.parse::<u16>().ok() == Some(destination.port);
     }
+    if let Some(value) = matcher.strip_prefix("protocol:") {
+        return protocol.eq_ignore_ascii_case(value);
+    }
     false
+}
+
+fn ip_in_cidr(ip: IpAddr, cidr: &str) -> bool {
+    let Some((network, prefix)) = cidr.split_once('/') else {
+        return false;
+    };
+    let Ok(prefix) = prefix.parse::<u8>() else {
+        return false;
+    };
+    match (ip, network.parse::<IpAddr>()) {
+        (IpAddr::V4(ip), Ok(IpAddr::V4(network))) if prefix <= 32 => {
+            let mask = if prefix == 0 {
+                0
+            } else {
+                u32::MAX << (32 - u32::from(prefix))
+            };
+            (u32::from(ip) & mask) == (u32::from(network) & mask)
+        }
+        (IpAddr::V6(ip), Ok(IpAddr::V6(network))) if prefix <= 128 => {
+            let ip = u128::from_be_bytes(ip.octets());
+            let network = u128::from_be_bytes(network.octets());
+            let mask = if prefix == 0 {
+                0
+            } else {
+                u128::MAX << (128 - u32::from(prefix))
+            };
+            (ip & mask) == (network & mask)
+        }
+        _ => false,
+    }
+}
+
+fn parse_ipv4_cidr(input: &str) -> Option<(u32, u8)> {
+    let (network, prefix) = input.split_once('/')?;
+    let network = network.parse::<Ipv4Addr>().ok()?;
+    let prefix = prefix.parse::<u8>().ok()?;
+    (prefix <= 32).then_some((u32::from(network), prefix))
+}
+
+fn normalize_fake_ip_domain(domain: &str) -> Option<String> {
+    let normalized = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    (!normalized.is_empty()
+        && normalized
+            .chars()
+            .any(|ch| ch.is_ascii_alphabetic() || ch == '-'))
+    .then_some(normalized)
 }
 
 fn resolved_route_for_rule(upstream: &UpstreamConfig, rule: &RouteRule) -> ResolvedRoute {
@@ -1440,6 +1646,83 @@ mod tests {
         );
         assert_eq!(proxy.route_decision, "proxy");
         assert_eq!(proxy.upstream_mode, "trojan");
+    }
+
+    #[test]
+    fn resolve_route_supports_composite_predicates_and_cidr() {
+        let metrics = Arc::new(MetricsBundle::new("rust-core", "route-predicates").expect("metrics"));
+        let state = EngineState::new(
+            CoreConfig {
+                routes: vec![
+                    RouteRule {
+                        action: "direct".to_string(),
+                        r#match: "protocol=dns,domain_suffix=internal.test".to_string(),
+                    },
+                    RouteRule {
+                        action: "reject".to_string(),
+                        r#match: "protocol=tcp,ip_cidr=10.0.0.0/8,port_range=1-1024".to_string(),
+                    },
+                ],
+                ..CoreConfig::default()
+            },
+            metrics,
+        );
+
+        let direct = state.resolve_route(
+            &Destination {
+                host: "svc.internal.test".to_string(),
+                port: 53,
+            },
+            "dns",
+        );
+        assert_eq!(direct.route_decision, "direct");
+
+        let reject = state.resolve_route(
+            &Destination {
+                host: "10.10.1.8".to_string(),
+                port: 443,
+            },
+            "tcp",
+        );
+        assert_eq!(reject.route_decision, "reject");
+
+        let proxy = state.resolve_route(
+            &Destination {
+                host: "10.10.1.8".to_string(),
+                port: 8443,
+            },
+            "tcp",
+        );
+        assert_eq!(proxy.route_decision, "proxy");
+    }
+
+    #[test]
+    fn fake_ip_allocation_roundtrip_restores_domain() {
+        let metrics = Arc::new(MetricsBundle::new("rust-core", "fake-ip-test").expect("metrics"));
+        let state = EngineState::new(
+            CoreConfig {
+                dns: DnsConfig {
+                    fake_ip: DnsFakeIpConfig {
+                        enabled: true,
+                        range: Some("198.18.0.0/15".to_string()),
+                    },
+                    ..CoreConfig::default().dns
+                },
+                ..CoreConfig::default()
+            },
+            metrics,
+        );
+
+        let fake_ip = state
+            .lookup_or_allocate_fake_ip("example.com")
+            .expect("fake ip assigned");
+        let restored = state.restore_fake_ip_destination(&Destination {
+            host: fake_ip.to_string(),
+            port: 443,
+        });
+
+        assert_eq!(restored.host, "example.com");
+        assert_eq!(restored.port, 443);
     }
 
     async fn handle_ss_server_connection(
