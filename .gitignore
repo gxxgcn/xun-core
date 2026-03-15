@@ -18,3 +18,4 @@ tmp/
 *.profraw
 *.profdata
 deploy/compose/targets/www/downloads/*.bin
+ios
