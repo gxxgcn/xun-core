@@ -1,0 +1,43 @@
+id: tun_dns_forward
+version: 1
+description: DNS forwarding scenario with session and pipeline observability enabled.
+topology:
+  ingress: tun
+  debug_listener:
+    enabled: true
+    protocol: socks5
+    listen: 0.0.0.0:1080
+  upstream:
+    mode: direct
+traffic_model:
+  protocol: dns
+  concurrency: 128
+  requests_per_second: 1000
+  payload_bytes: 128
+network_profile:
+  latency_ms: 8
+  jitter_ms: 2
+  packet_loss_percent: 0.5
+  bandwidth_mbps: 50
+rule_profile:
+  mode: dns-proxy
+  rules:
+    - action: proxy
+      match: protocol=dns
+dns_profile:
+  mode: forward
+  cache: true
+  upstream: 10.10.0.53:53
+observability_profile:
+  metrics_interval_seconds: 3
+  log_level: debug
+  capture_packets: true
+  capture_interfaces: [tun0, eth0]
+assertions:
+  success_rate_min: 0.995
+  latency_p95_ms_max: 40
+  throughput_mbps_min: 5
+  active_sessions_max: 1024
+comparability:
+  mode: strict
+  baselines: [rust-core, sing-box]

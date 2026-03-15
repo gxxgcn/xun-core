@@ -1,0 +1,12 @@
+[package]
+name = "core-observability"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow.workspace = true
+prometheus.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+core-pipeline = { path = "../core-pipeline" }
+core-session = { path = "../core-session" }

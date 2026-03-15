@@ -1,0 +1,1131 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Xun Core 测试报告查看器</title>
+  <style>
+    :root {
+      --bg: #f5f1e8;
+      --paper: rgba(255, 252, 246, 0.96);
+      --paper-strong: #fffdf9;
+      --ink: #1f2937;
+      --muted: #6b7280;
+      --line: #ddd3c2;
+      --accent: #8b5e00;
+      --accent-soft: #fff6e7;
+      --good: #166534;
+      --good-bg: #dcfce7;
+      --warn: #9a6700;
+      --warn-bg: #fef3c7;
+      --bad: #9f1239;
+      --bad-bg: #ffe4e6;
+      --shadow: 0 14px 34px rgba(31, 41, 55, 0.08);
+      --radius: 22px;
+    }
+
+    * { box-sizing: border-box; }
+    html, body { overflow-x: hidden; }
+    body {
+      margin: 0;
+      color: var(--ink);
+      font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Segoe UI", sans-serif;
+      background:
+        radial-gradient(circle at top right, rgba(139, 94, 0, 0.12), transparent 24%),
+        linear-gradient(180deg, #fbf7ef 0%, var(--bg) 100%);
+    }
+
+    .wrap {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 24px 14px 56px;
+    }
+
+    .hero, .panel, .scenario-card {
+      background: var(--paper);
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      box-shadow: var(--shadow);
+      backdrop-filter: blur(8px);
+    }
+
+    .hero, .panel, .scenario-card { padding: 18px; }
+
+    .hero h1 {
+      margin: 0 0 10px;
+      font-size: 30px;
+      line-height: 1.1;
+    }
+
+    .hero p, .panel p {
+      margin: 0;
+      color: var(--muted);
+      line-height: 1.65;
+    }
+
+    .toolbar {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto auto;
+      gap: 10px;
+      margin-top: 16px;
+      align-items: center;
+    }
+
+    .toolbar input[type="text"] {
+      min-width: 0;
+      min-height: 42px;
+      border-radius: 12px;
+      border: 1px solid #d8cfbf;
+      background: #fff;
+      padding: 0 14px;
+      font: inherit;
+    }
+
+    .toolbar button, .toolbar label, .tab {
+      min-height: 42px;
+      border-radius: 12px;
+      border: 1px solid rgba(139, 94, 0, 0.16);
+      background: #fff8eb;
+      color: #7a4a07;
+      font: inherit;
+      font-weight: 700;
+      padding: 0 14px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      text-decoration: none;
+    }
+
+    .toolbar input[type="file"] { display: none; }
+
+    .small {
+      color: var(--muted);
+      font-size: 13px;
+      line-height: 1.6;
+      margin-top: 10px;
+      word-break: break-word;
+    }
+
+    .empty {
+      margin-top: 24px;
+      padding: 18px;
+      border-radius: 20px;
+      border: 1px dashed #d7cfbf;
+      color: var(--muted);
+      background: rgba(255,255,255,0.58);
+      line-height: 1.75;
+    }
+
+    .section-title {
+      margin: 24px 0 12px;
+      font-size: 21px;
+      line-height: 1.2;
+    }
+
+    .headline-title {
+      margin: 0 0 8px;
+      font-size: 20px;
+      line-height: 1.3;
+    }
+
+    .status-line {
+      margin-top: 10px;
+      color: var(--muted);
+      font-size: 14px;
+      word-break: break-word;
+    }
+
+    .summary-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      gap: 10px;
+    }
+
+    .protocol-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      gap: 12px;
+      margin-top: 12px;
+    }
+
+    .protocol-card {
+      background: #faf6ee;
+      border: 1px solid #eadfcd;
+      border-radius: 18px;
+      padding: 16px;
+      min-width: 0;
+    }
+
+    .protocol-card h4 {
+      margin: 0 0 8px;
+      font-size: 18px;
+      line-height: 1.2;
+    }
+
+    .protocol-card p {
+      margin: 8px 0 0;
+      color: var(--muted);
+      line-height: 1.7;
+    }
+
+    .protocol-card ul {
+      margin: 10px 0 0;
+      padding-left: 18px;
+      line-height: 1.7;
+    }
+
+    .metric {
+      background: #faf6ee;
+      border: 1px solid #eadfcd;
+      border-radius: 16px;
+      padding: 14px;
+      min-width: 0;
+    }
+
+    .metric span {
+      display: block;
+      font-size: 12px;
+      color: var(--muted);
+      margin-bottom: 8px;
+    }
+
+    .metric strong {
+      display: block;
+      font-size: 24px;
+      line-height: 1.1;
+      margin-bottom: 6px;
+    }
+
+    .tabs {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin: 22px 0 14px;
+    }
+
+    .tab.active {
+      background: #8b5e00;
+      color: #fff9f2;
+      border-color: #8b5e00;
+    }
+
+    .scenario-list {
+      display: grid;
+      gap: 14px;
+    }
+
+    .scenario-card h3 {
+      margin: 0;
+      font-size: 22px;
+      line-height: 1.25;
+      word-break: break-word;
+    }
+
+    .scenario-top {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+      margin-bottom: 10px;
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 5px 10px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 800;
+      line-height: 1;
+      white-space: nowrap;
+    }
+
+    .badge.good { color: var(--good); background: var(--good-bg); }
+    .badge.warn { color: var(--warn); background: var(--warn-bg); }
+    .badge.bad { color: var(--bad); background: var(--bad-bg); }
+
+    .scenario-desc {
+      margin: 8px 0 14px;
+      color: var(--muted);
+      line-height: 1.65;
+      word-break: break-word;
+    }
+
+    .table-wrap {
+      width: 100%;
+      overflow-x: auto;
+      border: 1px solid #eadfcd;
+      border-radius: 16px;
+      background: var(--paper-strong);
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      table-layout: fixed;
+    }
+
+    th, td {
+      padding: 11px 12px;
+      text-align: left;
+      vertical-align: top;
+      border-bottom: 1px solid #eee3d2;
+      font-size: 14px;
+      line-height: 1.55;
+      word-break: break-word;
+      overflow-wrap: anywhere;
+    }
+
+    thead th {
+      background: #faf6ee;
+      color: #5b616d;
+      font-size: 12px;
+      font-weight: 800;
+    }
+
+    tbody tr:last-child td { border-bottom: none; }
+
+    .analysis {
+      margin-top: 14px;
+      padding: 14px 16px;
+      border-radius: 16px;
+      background: #fbf7ef;
+      border: 1px solid #eadfcd;
+      line-height: 1.72;
+      color: #354052;
+    }
+
+    .analysis-title {
+      display: block;
+      margin-bottom: 8px;
+      color: #111827;
+    }
+
+    .analysis p {
+      margin: 0 0 8px;
+    }
+
+    .analysis p:last-child { margin-bottom: 0; }
+
+    .caveat-list {
+      margin: 10px 0 0;
+      padding-left: 18px;
+      color: var(--muted);
+    }
+
+    .caveat-list li {
+      margin-bottom: 6px;
+      word-break: break-word;
+    }
+
+    .error-panel {
+      margin-top: 12px;
+      border: 1px solid #eadfcd;
+      border-radius: 16px;
+      background: #fffaf2;
+      overflow: hidden;
+    }
+
+    .error-panel summary {
+      list-style: none;
+      cursor: pointer;
+      padding: 12px 14px;
+      font-weight: 700;
+      color: #7a4a07;
+      background: #fff6e7;
+      border-bottom: 1px solid transparent;
+    }
+
+    .error-panel summary::-webkit-details-marker {
+      display: none;
+    }
+
+    .error-panel[open] summary {
+      border-bottom-color: #eadfcd;
+    }
+
+    .error-list {
+      padding: 12px 14px 14px;
+      display: grid;
+      gap: 10px;
+    }
+
+    .error-item {
+      padding: 10px 12px;
+      border-radius: 12px;
+      background: #fffdf9;
+      border: 1px solid #f0e6d7;
+    }
+
+    .error-item strong {
+      display: block;
+      margin-bottom: 6px;
+      color: #111827;
+    }
+
+    .error-item pre {
+      margin: 0;
+      white-space: pre-wrap;
+      word-break: break-word;
+      overflow-wrap: anywhere;
+      font: 12px/1.6 ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      color: #5b616d;
+    }
+
+    @media (max-width: 760px) {
+      .wrap { padding: 18px 12px 40px; }
+      .hero h1 { font-size: 26px; }
+      .toolbar { grid-template-columns: 1fr; }
+      th, td { padding: 9px 10px; font-size: 13px; }
+    }
+  </style>
+</head>
+<body>
+  <main class="wrap">
+    <section class="hero">
+      <h1>Xun Core 测试报告</h1>
+      <p>
+        这里直接读取一份汇总后的 <code>benchmark-suite-report.json</code>，把直连、SS、Trojan 等不同测试结果统一展示。
+        页面优先用中文和产品视角来表达，让你先看懂“能不能用、稳不稳、差在哪”，再看细节指标。
+      </p>
+      <div class="toolbar">
+        <input id="dataPath" type="text" placeholder="输入总报告路径，例如 ../results/benchmark-suite-report.json">
+        <button id="loadButton" type="button">加载总报告</button>
+        <label for="fileInput">选择 JSON 文件</label>
+        <input id="fileInput" type="file" accept="application/json,.json">
+      </div>
+      <p class="small">
+        推荐集成方式：Swift 侧只维护一份总报告 JSON，WKWebView 直接加载这个页面；这样 App 中不需要来回切换多份测试文件。
+      </p>
+    </section>
+
+    <div id="emptyState" class="empty">
+      还没有加载总报告。你可以输入一份 <code>benchmark-suite-report.json</code> 路径，或者直接选择本地 JSON 文件。
+    </div>
+
+    <section id="content" hidden>
+      <h2 class="section-title">总览</h2>
+      <div id="suiteHeadline" class="panel"></div>
+
+      <div id="suiteSummary" class="summary-grid" style="margin-top: 12px;"></div>
+
+      <h2 class="section-title">协议完成度</h2>
+      <div id="protocolSummary" class="protocol-grid"></div>
+
+      <h2 class="section-title">DNS 结论</h2>
+      <div id="dnsSummary" class="summary-grid"></div>
+
+      <div class="tabs" id="tabs"></div>
+      <div id="scenarioList" class="scenario-list"></div>
+    </section>
+  </main>
+
+  <script>
+    const dataPathInput = document.getElementById('dataPath');
+    const loadButton = document.getElementById('loadButton');
+    const fileInput = document.getElementById('fileInput');
+    const emptyState = document.getElementById('emptyState');
+    const content = document.getElementById('content');
+    const suiteHeadline = document.getElementById('suiteHeadline');
+    const suiteSummary = document.getElementById('suiteSummary');
+    const protocolSummary = document.getElementById('protocolSummary');
+    const dnsSummary = document.getElementById('dnsSummary');
+    const tabs = document.getElementById('tabs');
+    const scenarioList = document.getElementById('scenarioList');
+    const params = new URLSearchParams(window.location.search);
+
+    let currentSuite = null;
+    let activeFilter = 'all';
+
+    function normalizePayload(payload) {
+      if (Array.isArray(payload.reports)) return payload;
+      return {
+        generated_at: new Date().toISOString(),
+        title: 'Xun Core Benchmark Suite',
+        totals: {
+          total_scenarios: 1,
+          completed_scenarios: 1,
+          blocked_scenarios: 0,
+          supported_targets: Object.keys(payload.comparison?.targets || {}).length,
+          blocked_targets: 0,
+          pending_targets: 0,
+        },
+        reports: [{
+          scenario_id: payload.metadata?.scenario_id || 'single-report',
+          description: null,
+          category: payload.metadata?.egress_mode === 'real_node' ? 'real-node' : 'lab',
+          protocol_family: inferProtocolFamily(payload),
+          workload_kind: payload.metadata?.workload_kind || 'unspecified',
+          output_dir: payload.metadata?.output_dir || '',
+          report: payload,
+        }],
+      };
+    }
+
+    function inferProtocolFamily(report) {
+      const targets = Object.values(report.comparison?.targets || {});
+      const protocol = targets.find((item) => item.node_protocol)?.node_protocol;
+      return protocol || (report.metadata?.egress_mode === 'real_node' ? 'real-node' : 'direct');
+    }
+
+    function scenarioName(id) {
+      const map = {
+        web_page_basic: '直连网页访问',
+        file_download_medium: '直连 10MB 下载',
+        file_download_large: '直连 100MB 下载',
+        dns_doh_direct: '直连 DoH 查询',
+        dns_dot_direct: '直连 DoT 查询',
+        lab_ss_tcp_echo: 'SS 实验室 TCP Echo',
+        lab_ss_udp_echo: 'SS 实验室 UDP Echo',
+        lab_trojan_tcp_echo: 'Trojan 实验室 TCP Echo',
+        lab_trojan_udp_echo: 'Trojan 实验室 UDP Echo',
+        realnode_web_page_ss: 'SS 节点网页访问',
+        realnode_web_page_trojan: 'Trojan 节点网页访问',
+        realnode_download_ss: 'SS 节点文件下载',
+        realnode_download_trojan: 'Trojan 节点文件下载',
+        realnode_dns_ss: 'SS 节点 DNS 查询',
+        realnode_dns_ss_doh: 'SS 节点 DoH 查询',
+        realnode_dns_trojan: 'Trojan 节点 DNS 查询',
+        realnode_dns_trojan_dot: 'Trojan 节点 DoT 查询',
+      };
+      return map[id] || id;
+    }
+
+    function scenarioHint(entry) {
+      const map = {
+        web_page_basic: '模拟用户打开一个网页，主要看网页是否能稳定打开、延迟是否可接受。',
+        file_download_medium: '模拟用户下载 10MB 文件，用来做日常回归，快速判断下载是否完整、速度是否正常。',
+        file_download_large: '模拟用户下载 100MB 文件，主要看持续吞吐、缓冲策略和长连接稳定性。',
+        dns_doh_direct: '直连公共 DoH 服务器，用来验证 Xun Core 的 HTTPS DNS 执行器。',
+        dns_dot_direct: '直连公共 DoT 服务器，用来验证 Xun Core 的 TLS DNS 执行器。',
+        lab_ss_tcp_echo: '实验室里的 SS TCP 回环测试，用来排除公网节点波动。',
+        lab_ss_udp_echo: '实验室里的 SS UDP 回环测试，用来确认 UDP 数据面和回包路径。',
+        lab_trojan_tcp_echo: '实验室里的 Trojan TCP 回环测试，用来确认协议和转发主路径。',
+        lab_trojan_udp_echo: '实验室里的 Trojan UDP 回环测试，用来确认 UDP framing 和回包路径。',
+        realnode_web_page_ss: '通过真实 SS 节点访问专用测速站页面，主要确认代理链路和真实公网 HTTPS 页面访问能力。',
+        realnode_web_page_trojan: '通过真实 Trojan 节点访问专用测速站页面，主要确认代理链路和真实公网 HTTPS 页面访问能力。',
+        realnode_download_ss: '通过真实 SS 节点下载专用测速站的 100MB 文件，适合判断持续下载能力和吞吐稳定性。',
+        realnode_download_trojan: '通过真实 Trojan 节点下载专用测速站的 100MB 文件，适合判断持续下载能力和吞吐稳定性。',
+        realnode_dns_ss: '通过真实 SS 节点转发 DNS 查询，用来判断真实节点 UDP DNS 路径是否可用。',
+        realnode_dns_ss_doh: '通过真实 SS 节点转发 DoH 查询，用来区分 SS 节点是 UDP DNS 有问题，还是整体 DNS 都有问题。',
+        realnode_dns_trojan: '通过真实 Trojan 节点转发 DNS 查询，用来判断真实节点 UDP DNS 路径是否可用。',
+        realnode_dns_trojan_dot: '通过真实 Trojan 节点转发 DoT 查询，用来验证 TLS 版 DNS 在代理路径上是否稳定。',
+      };
+      return map[entry.scenario_id] || entry.description || '这是一个固定参数的回归测试场景。';
+    }
+
+    function categoryLabel(category) {
+      if (category === 'real-node') return '真实节点';
+      if (category === 'lab') return '实验室基准';
+      return category || '未分类';
+    }
+
+    function familyLabel(family) {
+      if (family === 'direct') return '直连';
+      if (family === 'ss') return 'SS';
+      if (family === 'trojan') return 'Trojan';
+      if (family === 'real-node') return '真实节点';
+      return family || '未知';
+    }
+
+    function workloadLabel(kind) {
+      const map = {
+        web_page: '网页访问',
+        file_download_medium: '10MB 下载',
+        file_download_large: '大文件下载',
+        file_download: '文件下载',
+        dns: 'DNS 查询',
+        dns_query: 'DNS 查询',
+        tcp_echo: 'TCP Echo',
+        udp: 'UDP Echo',
+        unspecified: '未说明',
+      };
+      return map[kind] || kind;
+    }
+
+    function targetLabel(name) {
+      const map = {
+        'rust-core': 'Rust 内核',
+        'sing-box': 'sing-box',
+      };
+      return map[name] || name;
+    }
+
+    function orderedTargets(targets) {
+      const order = { 'rust-core': 0, 'sing-box': 1, 'mihomo': 2 };
+      return Object.entries(targets || {}).sort((a, b) => {
+        const left = order[a[0]] ?? 99;
+        const right = order[b[0]] ?? 99;
+        return left - right || a[0].localeCompare(b[0], 'zh-CN');
+      });
+    }
+
+    function supportLabel(state) {
+      if (state === 'supported') return '已纳入正式对照';
+      if (state === 'not_supported_yet') return '暂未支持';
+      if (state === 'skipped') return '已跳过';
+      return state || '未知';
+    }
+
+    function statusLabel(summary) {
+      if (summary.support_state === 'not_supported_yet') return ['warn', '暂未接入这类能力'];
+      if (summary.status === 'completed' && (summary.metrics?.error_rate || 0) === 0) return ['good', '通过'];
+      if (summary.status === 'completed') return ['warn', '可用但有风险'];
+      if (summary.status === 'skipped') return ['warn', '跳过'];
+      return ['bad', '失败'];
+    }
+
+    function tabLabel(key) {
+      if (key === 'all') return '全部';
+      if (key === 'direct') return '直连';
+      if (key === 'ss') return 'SS';
+      if (key === 'trojan') return 'Trojan';
+      return key;
+    }
+
+    function availableTabs(suite) {
+      const keys = new Set(['all']);
+      for (const entry of suite.reports) {
+        keys.add(entry.protocol_family === 'direct' ? 'direct' : entry.protocol_family);
+      }
+      return Array.from(keys);
+    }
+
+    function formatPercent(value) {
+      return `${((value || 0) * 100).toFixed(1)}%`;
+    }
+
+    function formatMs(value) {
+      return value ? `${value.toFixed(2)} ms` : '-';
+    }
+
+    function formatMbps(value) {
+      return value ? `${value.toFixed(3)} Mbps` : '-';
+    }
+
+    function formatMiB(value) {
+      return value ? `${value.toFixed(2)} MiB` : '-';
+    }
+
+    function verdictText(entry) {
+      const supported = Object.values(entry.report.comparison.targets || {})
+        .filter((item) => item.support_state === 'supported');
+      const completed = supported.filter((item) => item.status === 'completed').length;
+      const failed = supported.length - completed;
+      if (!supported.length) return '当前没有已支持的内核参与正式对照。';
+      if (failed === 0) return '这组测试已通过，可作为当前阶段的可用基线。';
+      if (completed === 0) return '这组测试全部阻塞，当前不适合作为稳定基线。';
+      return `这组测试部分通过，已支持内核里还有 ${failed} 个阻塞项，适合先排障再继续推进。`;
+    }
+
+    function renderHeadline(suite) {
+      const title = suite.title || 'Xun Core Benchmark Suite';
+      const hostCount = suite.reports.filter((entry) => entry.report?.metadata?.execution_mode === 'macos-host').length;
+      suiteHeadline.innerHTML = `
+        <h3 class="headline-title">${escapeHtml(title)}</h3>
+        <p>
+          这份报告已经把不同节点类型和不同测试场景汇总到一份 JSON 里。你可以先看每个场景是否通过，再看延迟、吞吐、内存这些关键指标，最后再看下面的文字分析。
+        </p>
+        <div class="status-line">
+          当前基线来源：${escapeHtml(hostCount > 0 ? 'macOS host' : '历史结果回退')}
+        </div>
+        <div class="status-line">
+          当前下载优化基线：10MB + 100MB
+        </div>
+        <div class="status-line">
+          报告生成时间：${escapeHtml(new Date(suite.generated_at).toLocaleString('zh-CN', { hour12: false }))}
+        </div>
+      `;
+    }
+
+    function layerLabel(layer) {
+      if (layer === 'quick-regression') return '快速回归';
+      if (layer === 'optimization-validation') return '优化验证';
+      return layer || '未分层';
+    }
+
+    function formatBytes(bytes) {
+      if (!bytes) return '不涉及';
+      if (bytes >= 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} GB`;
+      if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(0)} MB`;
+      if (bytes >= 1024) return `${(bytes / 1024).toFixed(0)} KB`;
+      return `${bytes} B`;
+    }
+
+    function renderSummary(suite) {
+      const items = [
+        ['测试场景', suite.totals?.total_scenarios ?? suite.reports.length, '这份总报告一共包含多少个测试场景'],
+        ['完全通过', suite.totals?.completed_scenarios ?? 0, '已支持内核都通过的场景数'],
+        ['存在阻塞', suite.totals?.blocked_scenarios ?? 0, '还有失败内核的场景数'],
+        ['正式对照内核', suite.totals?.supported_targets ?? 0, '目前纳入正式对比的测试目标数量'],
+        ['失败目标', suite.totals?.blocked_targets ?? 0, '当前仍然失败的目标数量'],
+        ['暂未支持', suite.totals?.pending_targets ?? 0, '例如真实节点下 Rust 内核尚未接入'],
+      ];
+      suiteSummary.innerHTML = items.map(([title, value, note]) => `
+        <div class="metric">
+          <span>${escapeHtml(title)}</span>
+          <strong>${escapeHtml(value)}</strong>
+          <div class="small">${escapeHtml(note)}</div>
+        </div>
+      `).join('');
+    }
+
+    function findScenario(suite, scenarioId) {
+      return suite.reports.find((entry) => entry.scenario_id === scenarioId) || null;
+    }
+
+    function isScenarioPassed(entry) {
+      if (!entry) return false;
+      const supported = Object.values(entry.report.comparison.targets || {})
+        .filter((item) => item.support_state === 'supported');
+      return supported.length > 0 && supported.every((item) => item.status === 'completed');
+    }
+
+    function isNodeVerificationPending(entry) {
+      if (!entry?.report?.aggregate?.targets) return false;
+      return Object.values(entry.report.aggregate.targets).some((item) => item.node_verification_pending);
+    }
+
+    function protocolCardState(suite, family) {
+      if (family === 'ss') {
+        const labTcp = findScenario(suite, 'lab_ss_tcp_echo');
+        const labUdp = findScenario(suite, 'lab_ss_udp_echo');
+        const realWeb = findScenario(suite, 'realnode_web_page_ss');
+        const realDownload = findScenario(suite, 'realnode_download_ss');
+        const realDns = findScenario(suite, 'realnode_dns_ss');
+        const realDnsPassed = isScenarioPassed(realDns);
+        const realDnsPending = isNodeVerificationPending(realDns);
+        return {
+          title: 'SS',
+          badgeTone: realDnsPassed ? 'good' : 'warn',
+          badgeText: realDnsPassed ? '真实 DNS 已通过' : (realDnsPending ? '真实 DNS 待节点验证' : '真实 DNS 未通过'),
+          lines: [
+            `实验室 TCP：${isScenarioPassed(labTcp) ? '已通过' : '未通过'}`,
+            `实验室 UDP：${isScenarioPassed(labUdp) ? '已通过' : '未通过'}`,
+            `真实网页：${isScenarioPassed(realWeb) ? '已通过' : '未通过'}`,
+            `真实下载：${isScenarioPassed(realDownload) ? '已通过' : '未通过'}`,
+            `真实 DNS：${realDnsPassed ? '已通过' : (realDnsPending ? '待节点验证' : '未通过')}`,
+          ],
+          summary: realDnsPassed
+            ? '当前可以认为 SS 的实验室 UDP 和真实 DNS 都已拿到可用结果。'
+            : (realDnsPending
+              ? '当前可以确认 SS 的实验室 UDP 已通过，但真实节点 DNS 还不能认定为稳定通过，更像是节点 UDP 路径仍待验证。'
+              : '当前 SS 仍有真实节点路径未打通，需要继续区分节点问题和内核问题。'),
+        };
+      }
+
+      const labTcp = findScenario(suite, 'lab_trojan_tcp_echo');
+      const labUdp = findScenario(suite, 'lab_trojan_udp_echo');
+      const realWeb = findScenario(suite, 'realnode_web_page_trojan');
+      const realDownload = findScenario(suite, 'realnode_download_trojan');
+      const realDns = findScenario(suite, 'realnode_dns_trojan');
+      const realDnsPassed = isScenarioPassed(realDns);
+      return {
+        title: 'Trojan',
+        badgeTone: realDnsPassed ? 'good' : 'warn',
+        badgeText: realDnsPassed ? '真实 DNS 已通过' : '真实 DNS 未完成',
+        lines: [
+          `实验室 TCP：${isScenarioPassed(labTcp) ? '已通过' : '未通过'}`,
+          `实验室 UDP：${isScenarioPassed(labUdp) ? '已通过' : '未通过'}`,
+          `真实网页：${isScenarioPassed(realWeb) ? '已通过' : '未通过'}`,
+          `真实下载：${isScenarioPassed(realDownload) ? '已通过' : '未通过'}`,
+          `真实 DNS：${realDnsPassed ? '已通过' : '未完成'}`,
+        ],
+        summary: realDnsPassed
+          ? '当前 Trojan 的真实 DNS 已通过，说明这一条 UDP DNS 主路径已经拿到稳定结果。'
+          : '当前 Trojan 还需要继续补实验室或真实 DNS 结果，暂时不能算完整收口。',
+      };
+    }
+
+    function renderProtocolSummary(suite) {
+      const cards = ['ss', 'trojan'].map((family) => protocolCardState(suite, family));
+      protocolSummary.innerHTML = cards.map((card) => `
+        <article class="protocol-card">
+          <div class="scenario-top">
+            <span class="badge ${escapeHtml(card.badgeTone)}">${escapeHtml(card.badgeText)}</span>
+          </div>
+          <h4>${escapeHtml(card.title)}</h4>
+          <ul>
+            ${card.lines.map((line) => `<li>${escapeHtml(line)}</li>`).join('')}
+          </ul>
+          <p>${escapeHtml(card.summary)}</p>
+        </article>
+      `).join('');
+    }
+
+    function summarizeDnsDetour(detour) {
+      if (detour === 'proxy') return '代理 DNS';
+      if (detour === 'direct') return '直连 DNS';
+      return detour || '未提供';
+    }
+
+    function summarizeDnsStrategy(strategy) {
+      if (strategy === 'system_first') return '系统 DNS 优先';
+      if (strategy === 'fixed_first') return '固定 DNS 优先';
+      if (strategy === 'proxy_first') return '代理 DNS 优先';
+      return strategy || '未提供';
+    }
+
+    function renderDnsSummary(suite) {
+      const reports = suite.reports
+        .map((entry) => entry.report?.metadata)
+        .filter(Boolean);
+      const strategyCounts = new Map();
+      const detourCounts = new Map();
+      const ipCounts = new Map();
+      let fallbackTriggered = 0;
+
+      reports.forEach((metadata) => {
+        strategyCounts.set(metadata.dns_strategy || '未提供', (strategyCounts.get(metadata.dns_strategy || '未提供') || 0) + 1);
+        detourCounts.set(metadata.dns_detour || '未提供', (detourCounts.get(metadata.dns_detour || '未提供') || 0) + 1);
+        ipCounts.set(metadata.dns_ip_strategy || '未提供', (ipCounts.get(metadata.dns_ip_strategy || '未提供') || 0) + 1);
+        if (metadata.dns_fallback_used === true) fallbackTriggered += 1;
+      });
+
+      const topValue = (counts) => [...counts.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] || '未提供';
+      const primaryStrategy = topValue(strategyCounts);
+      const primaryDetour = topValue(detourCounts);
+      const primaryIpStrategy = topValue(ipCounts);
+
+      const cards = [
+        ['默认策略', summarizeDnsStrategy(primaryStrategy), '当前多数场景优先使用的 DNS 策略'],
+        ['主要路径', summarizeDnsDetour(primaryDetour), '当前多数场景的 DNS 是直连还是走代理'],
+        ['IPv4 / IPv6', primaryIpStrategy, '当前基线里最常见的 IP 解析偏好'],
+        ['fallback 触发', `${fallbackTriggered} 次`, '有多少场景在主 DNS 失败后切到了备用 DNS'],
+      ];
+
+      dnsSummary.innerHTML = cards.map(([title, value, note]) => `
+        <div class="metric">
+          <span>${escapeHtml(title)}</span>
+          <strong>${escapeHtml(value)}</strong>
+          <div class="small">${escapeHtml(note)}</div>
+        </div>
+      `).join('');
+    }
+
+    function renderTabs(suite) {
+      tabs.innerHTML = availableTabs(suite).map((key) => `
+        <button class="tab ${key === activeFilter ? 'active' : ''}" type="button" data-filter="${escapeHtml(key)}">
+          ${escapeHtml(tabLabel(key))}
+        </button>
+      `).join('');
+      tabs.querySelectorAll('.tab').forEach((button) => {
+        button.addEventListener('click', () => {
+          activeFilter = button.dataset.filter;
+          renderSuite(currentSuite);
+        });
+      });
+    }
+
+    function filterReports(suite) {
+      if (activeFilter === 'all') return suite.reports;
+      return suite.reports.filter((entry) => {
+        const family = entry.protocol_family === 'direct' ? 'direct' : entry.protocol_family;
+        return family === activeFilter;
+      });
+    }
+
+    function scenarioParameterRows(entry) {
+      const metadata = entry.report.metadata || {};
+      const fixture = metadata.node_fixture || '不涉及';
+      const routePolicy = metadata.route_policy || '固定场景内置策略';
+      return [
+        ['测试场景', scenarioName(entry.scenario_id)],
+        ['测试层级', layerLabel(entry.layer)],
+        ['测试类型', categoryLabel(entry.category)],
+        ['节点类型', familyLabel(entry.protocol_family)],
+        ['工作负载', workloadLabel(metadata.workload_kind || entry.workload_kind)],
+        ['文件规模', formatBytes(metadata.download_bytes)],
+        ['目标地址', metadata.public_target || '未提供'],
+        ['参数集', metadata.parameter_set || '未提供'],
+        ['执行方式', metadata.execution_mode || '未提供'],
+        ['DNS 策略', metadata.dns_strategy || '未提供'],
+        ['DNS 上游类型', metadata.dns_server_type || '未提供'],
+        ['DNS 路径', metadata.dns_detour === 'proxy' ? '代理 DNS' : metadata.dns_detour === 'direct' ? '直连 DNS' : (metadata.dns_detour || '未提供')],
+        ['IP 策略', metadata.dns_ip_strategy || '未提供'],
+        ['是否触发 fallback', metadata.dns_fallback_used === true ? '是' : metadata.dns_fallback_used === false ? '否' : '未提供'],
+        ['节点标识', fixture],
+        ['路由策略', routePolicy],
+        ['结果目录', entry.output_dir || metadata.output_dir || '未提供'],
+      ];
+    }
+
+    function scenarioResultRows(entry) {
+      const targets = orderedTargets(entry.report.comparison.targets || {});
+      const downloadScenario = ['file_download_medium', 'file_download_large', 'realnode_download_ss', 'realnode_download_trojan'].includes(entry.scenario_id);
+      const routeLabel = (mode) => {
+        if (!mode) return '-';
+        if (mode === 'force_proxy') return '强制代理';
+        if (mode === 'force_direct') return '强制直连';
+        if (mode === 'reject') return '拒绝';
+        return mode;
+      };
+      return targets.map(([targetName, summary]) => {
+        const [, label] = statusLabel(summary);
+        const aggregate = entry.report.aggregate?.targets?.[targetName];
+        const worstFailure = aggregate?.worst_failure_reason
+          ? aggregate.worst_failure_reason.split('\n')[0]
+          : '-';
+        let resultSummary = '-';
+        if (downloadScenario) {
+          if (summary.status === 'completed') {
+            resultSummary = aggregate
+              ? (aggregate.success_rate === 1 ? '下载完整，吞吐稳定' : '下载能通，但稳定性仍需观察')
+              : '下载完整';
+          } else {
+            resultSummary = '下载未完成';
+          }
+        }
+        return `
+          <tr>
+            <td>${escapeHtml(targetLabel(targetName))}</td>
+            <td>${escapeHtml(routeLabel(summary.route_mode))}</td>
+            <td>${escapeHtml(label)}</td>
+            <td>${escapeHtml(supportLabel(summary.support_state))}</td>
+            <td>${escapeHtml(formatPercent(summary.metrics?.success_rate))}</td>
+            <td>${escapeHtml(formatMs(summary.metrics?.latency_p95_ms))}</td>
+            <td>${escapeHtml(formatMbps(summary.metrics?.throughput_mbps))}</td>
+            <td>${escapeHtml(formatMiB(summary.metrics?.memory_mebibytes))}</td>
+            <td>${escapeHtml(String(summary.metrics?.active_sessions ?? '-'))}</td>
+            <td>${escapeHtml(formatPercent(summary.metrics?.error_rate))}</td>
+            <td>${aggregate ? escapeHtml(formatPercent(aggregate.success_rate)) : '-'}</td>
+            <td>${escapeHtml(downloadScenario ? resultSummary : worstFailure)}</td>
+          </tr>
+        `;
+      }).join('');
+    }
+
+    function scenarioAnalysis(entry) {
+      const report = entry.report;
+      const targets = orderedTargets(report.comparison.targets || {});
+      const supported = targets.filter(([, summary]) => summary.support_state === 'supported');
+      const passed = supported.filter(([, summary]) => summary.status === 'completed');
+      const bestLatency = passed.slice().sort((a, b) => (a[1].metrics?.latency_p95_ms || Infinity) - (b[1].metrics?.latency_p95_ms || Infinity))[0];
+      const bestThroughput = passed.slice().sort((a, b) => (b[1].metrics?.throughput_mbps || 0) - (a[1].metrics?.throughput_mbps || 0))[0];
+      const blocked = supported.filter(([, summary]) => summary.status !== 'completed');
+      const routeModes = [...new Set(targets.map(([, summary]) => summary.route_mode).filter(Boolean))];
+      const metadata = report.metadata || {};
+
+      let analysis = `
+        <span class="analysis-title">结果解读</span>
+        <p>${escapeHtml(scenarioHint(entry))}</p>
+        <p>${escapeHtml(verdictText(entry))}</p>
+      `;
+
+      if (routeModes.length) {
+        const routeText = routeModes.map((mode) => {
+          if (mode === 'force_proxy') return '强制代理路径';
+          if (mode === 'force_direct') return '强制直连路径';
+          if (mode === 'reject') return '拒绝路径';
+          return mode;
+        }).join('、');
+        analysis += `<p>这组结果主要反映 <strong>${escapeHtml(routeText)}</strong> 的表现，后续优化时可以直接对照这条路径是否变好。</p>`;
+      }
+
+      if (metadata.dns_strategy || metadata.dns_detour || metadata.dns_ip_strategy) {
+        const dnsPieces = [];
+        if (metadata.dns_strategy) dnsPieces.push(`DNS 策略是 ${metadata.dns_strategy}`);
+        if (metadata.dns_detour) dnsPieces.push(metadata.dns_detour === 'proxy' ? 'DNS 走代理路径' : 'DNS 走直连路径');
+        if (metadata.dns_ip_strategy) dnsPieces.push(`IP 策略为 ${metadata.dns_ip_strategy}`);
+        if (metadata.dns_fallback_used === true) dnsPieces.push('本次触发了 fallback DNS');
+        analysis += `<p>${escapeHtml(dnsPieces.join('，'))}。</p>`;
+      }
+
+      if (bestLatency) {
+        analysis += `<p>这次在已通过的目标里，响应最快的是 <strong>${escapeHtml(targetLabel(bestLatency[0]))}</strong>，P95 延迟约为 <strong>${escapeHtml(formatMs(bestLatency[1].metrics?.latency_p95_ms))}</strong>。</p>`;
+      }
+
+      if (bestThroughput && (bestThroughput[1].metrics?.throughput_mbps || 0) > 0) {
+        analysis += `<p>在传输速度上，这次表现最好的是 <strong>${escapeHtml(targetLabel(bestThroughput[0]))}</strong>，吞吐约为 <strong>${escapeHtml(formatMbps(bestThroughput[1].metrics?.throughput_mbps))}</strong>。</p>`;
+      }
+
+      if (report.aggregate) {
+        analysis += `<p>这个真实节点场景按 <strong>${escapeHtml(String(report.aggregate.sample_count))}</strong> 次结果聚合展示，优先看成功率、中位数和 P95，而不是单次波动。</p>`;
+        const pendingTargets = Object.entries(report.aggregate.targets)
+          .filter(([, item]) => item.node_verification_pending)
+          .map(([name]) => targetLabel(name));
+        if (pendingTargets.length) {
+          analysis += `<p>当前这组失败更接近 <strong>节点待验证</strong>，不是直接判定内核失败。受影响的目标有：${escapeHtml(pendingTargets.join('、'))}。</p>`;
+        }
+      }
+
+      if (blocked.length) {
+        analysis += `<p>当前仍有失败项，失败的目标有：${escapeHtml(blocked.map(([name]) => targetLabel(name)).join('、'))}。这些目标不适合直接拿来做稳定基线。具体错误可在下方单独展开查看。</p>`;
+      }
+
+      return analysis;
+    }
+
+    function scenarioErrorDetails(entry) {
+      const targets = orderedTargets(entry.report.comparison.targets || {});
+      const failed = targets
+        .filter(([, summary]) => summary.status !== 'completed' && (summary.error || summary.failure_phase || (summary.caveats || []).length))
+        .map(([targetName, summary]) => {
+          const parts = [];
+          if (summary.failure_phase) parts.push(`失败阶段：${summary.failure_phase}`);
+          if (summary.error) parts.push(summary.error);
+          if ((summary.caveats || []).length) parts.push(`补充说明：${summary.caveats.join('；')}`);
+          return { targetName, text: parts.join('\n\n') };
+        });
+
+      if (!failed.length) return '';
+
+      return `
+        <details class="error-panel">
+          <summary>查看错误详情</summary>
+          <div class="error-list">
+            ${failed.map((item) => `
+              <div class="error-item">
+                <strong>${escapeHtml(targetLabel(item.targetName))}</strong>
+                <pre>${escapeHtml(item.text)}</pre>
+              </div>
+            `).join('')}
+          </div>
+        </details>
+      `;
+    }
+
+    function renderScenarioCards(suite) {
+      const reports = filterReports(suite);
+      if (!reports.length) {
+        scenarioList.innerHTML = '<div class="empty">当前筛选条件下没有可展示的场景。</div>';
+        return;
+      }
+
+      scenarioList.innerHTML = reports.map((entry) => {
+        const result = entry.report;
+        const comparisonMode = result.metadata?.comparability_mode === 'strict' ? '严格可比' : '非严格可比';
+        return `
+          <article class="scenario-card">
+            <div class="scenario-top">
+              <span class="badge ${entry.category === 'real-node' ? 'warn' : 'good'}">${escapeHtml(categoryLabel(entry.category))}</span>
+              <span class="badge good">${escapeHtml(familyLabel(entry.protocol_family))}</span>
+              <span class="badge good">${escapeHtml(layerLabel(entry.layer))}</span>
+              <span class="badge warn">${escapeHtml(comparisonMode)}</span>
+            </div>
+            <h3>${escapeHtml(scenarioName(entry.scenario_id))}</h3>
+            <p class="scenario-desc">${escapeHtml(scenarioHint(entry))}</p>
+
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th style="width: 28%;">测试项</th>
+                    <th>测试参数</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${scenarioParameterRows(entry).map(([key, value]) => `
+                    <tr>
+                      <td>${escapeHtml(key)}</td>
+                      <td>${escapeHtml(value)}</td>
+                    </tr>
+                  `).join('')}
+                </tbody>
+              </table>
+            </div>
+
+            <div style="height: 12px;"></div>
+
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th style="width: 14%;">测试目标</th>
+                    <th style="width: 10%;">路径</th>
+                    <th style="width: 12%;">结果</th>
+                    <th style="width: 14%;">支持状态</th>
+                    <th style="width: 10%;">成功率</th>
+                    <th style="width: 12%;">P95 延迟</th>
+                    <th style="width: 12%;">吞吐</th>
+                    <th style="width: 12%;">内存</th>
+                    <th style="width: 7%;">会话</th>
+                    <th style="width: 7%;">错误率</th>
+                    <th style="width: 10%;">3次成功率</th>
+                    <th style="width: 15%;">结果摘要 / 最差失败</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${scenarioResultRows(entry)}
+                </tbody>
+              </table>
+            </div>
+
+            <div class="analysis">
+              ${scenarioAnalysis(entry)}
+            </div>
+
+            ${scenarioErrorDetails(entry)}
+          </article>
+        `;
+      }).join('');
+    }
+
+    function renderSuite(suite) {
+      currentSuite = suite;
+      emptyState.hidden = true;
+      content.hidden = false;
+      renderHeadline(suite);
+      renderSummary(suite);
+      renderProtocolSummary(suite);
+      renderDnsSummary(suite);
+      renderTabs(suite);
+      renderScenarioCards(suite);
+    }
+
+    async function loadFromPath(path) {
+      const response = await fetch(path);
+      if (!response.ok) throw new Error(`无法加载 ${path}`);
+      const suite = normalizePayload(await response.json());
+      dataPathInput.value = path;
+      activeFilter = 'all';
+      renderSuite(suite);
+    }
+
+    function loadFromObject(data) {
+      activeFilter = 'all';
+      renderSuite(normalizePayload(data));
+    }
+
+    function escapeHtml(input) {
+      return String(input)
+        .replaceAll('&', '&amp;')
+        .replaceAll('<', '&lt;')
+        .replaceAll('>', '&gt;')
+        .replaceAll('"', '&quot;')
+        .replaceAll("'", '&#39;');
+    }
+
+    loadButton.addEventListener('click', async () => {
+      if (!dataPathInput.value.trim()) return;
+      try {
+        await loadFromPath(dataPathInput.value.trim());
+      } catch (error) {
+        emptyState.hidden = false;
+        content.hidden = true;
+        emptyState.textContent = `加载失败：${error.message}`;
+      }
+    });
+
+    fileInput.addEventListener('change', async (event) => {
+      const file = event.target.files && event.target.files[0];
+      if (!file) return;
+      try {
+        loadFromObject(JSON.parse(await file.text()));
+      } catch (error) {
+        emptyState.hidden = false;
+        content.hidden = true;
+        emptyState.textContent = `JSON 解析失败：${error.message}`;
+      }
+    });
+
+    const initialPath = params.get('data');
+    if (initialPath) {
+      loadFromPath(initialPath).catch((error) => {
+        emptyState.textContent = `自动加载失败：${error.message}`;
+      });
+    }
+  </script>
+</body>
+</html>

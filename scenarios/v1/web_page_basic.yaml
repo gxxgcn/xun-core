@@ -1,0 +1,55 @@
+id: web_page_basic
+version: 1
+description: Load a simple HTML page through the proxy stack.
+execution:
+  mode: both
+  platform_targets: [linux-docker, macos-host]
+parameter_set:
+  name: web-baseline
+  dial_timeout_ms: 3000
+  idle_timeout_ms: 15000
+  dns_cache_ttl_seconds: 30
+  max_inflight_sessions: 128
+workload:
+  kind: web_page
+  url: http://target-web:8080/
+topology:
+  ingress: socks
+  debug_listener:
+    enabled: true
+    protocol: socks5
+    listen: 0.0.0.0:1080
+  upstream:
+    mode: direct
+traffic_model:
+  protocol: tcp
+  concurrency: 8
+  requests_per_second: 40
+  payload_bytes: 4096
+network_profile:
+  latency_ms: 5
+  jitter_ms: 1
+  packet_loss_percent: 0.0
+  bandwidth_mbps: 100
+rule_profile:
+  mode: proxy-only
+  rules:
+    - action: proxy
+      match: domain_suffix=.lab.internal
+dns_profile:
+  mode: forward
+  cache: true
+  upstream: 10.10.0.53:53
+observability_profile:
+  metrics_interval_seconds: 5
+  log_level: info
+  capture_packets: true
+  capture_interfaces: [eth0]
+assertions:
+  success_rate_min: 0.99
+  latency_p95_ms_max: 80
+  throughput_mbps_min: 5
+  active_sessions_max: 128
+comparability:
+  mode: strict
+  baselines: [rust-core, sing-box]

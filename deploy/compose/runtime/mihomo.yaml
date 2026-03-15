@@ -1,0 +1,5 @@
+mixed-port: 1080
+mode: rule
+proxies: []
+rules:
+  - MATCH,DIRECT

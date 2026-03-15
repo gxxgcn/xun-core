@@ -1,0 +1,114 @@
+services:
+  core-under-test:
+    image: ${CORE_IMAGE:-nextcore-local-core-test:latest}
+    pull_policy: never
+    build:
+      context: ../..
+      dockerfile: deploy/compose/Dockerfile.core
+    command: ["--config", "/runtime/core-app.yaml"]
+    cap_add: ["NET_ADMIN"]
+    volumes:
+      - ${RUN_DIR}/compose-runtime/core-app.yaml:/runtime/core-app.yaml:ro
+
+  baseline-sing-box:
+    image: gzxhwq/sing-box:latest
+    command: ["run", "-c", "/runtime/sing-box.json"]
+    environment:
+      ENABLE_DEPRECATED_LEGACY_DNS_SERVERS: "true"
+    cap_add: ["NET_ADMIN"]
+    volumes:
+      - ${RUN_DIR}/compose-runtime/sing-box.json:/runtime/sing-box.json:ro
+
+  baseline-mihomo:
+    image: metacubex/mihomo:latest
+    command: ["-f", "/runtime/mihomo.yaml"]
+    cap_add: ["NET_ADMIN"]
+    volumes:
+      - ${RUN_DIR}/compose-runtime/mihomo.yaml:/runtime/mihomo.yaml:ro
+
+  lab-ss-node:
+    image: gzxhwq/sing-box:latest
+    command: ["run", "-c", "/runtime/lab-ss-server.json"]
+    volumes:
+      - ${RUN_DIR}/compose-runtime/lab-ss-server.json:/runtime/lab-ss-server.json:ro
+
+  lab-trojan-node:
+    image: gzxhwq/sing-box:latest
+    command: ["run", "-c", "/runtime/lab-trojan-server.json"]
+    volumes:
+      - ${RUN_DIR}/compose-runtime/lab-trojan-server.json:/runtime/lab-trojan-server.json:ro
+      - ${RUN_DIR}/compose-runtime/lab-trojan-cert.pem:/runtime/lab-trojan-cert.pem:ro
+      - ${RUN_DIR}/compose-runtime/lab-trojan-key.pem:/runtime/lab-trojan-key.pem:ro
+
+  traffic-gen:
+    build:
+      context: ../..
+      dockerfile: deploy/compose/Dockerfile.traffic
+    command: ["sleep", "infinity"]
+    cap_add: ["NET_ADMIN"]
+    volumes:
+      - ${RUN_DIR}:/runtime
+      - ../../deploy/compose/traffic-gen/traffic.py:/opt/traffic.py:ro
+
+  pcap-capture:
+    build:
+      context: ../..
+      dockerfile: deploy/compose/Dockerfile.traffic
+    command: ["sleep", "infinity"]
+    network_mode: "service:traffic-gen"
+    volumes:
+      - ${RUN_DIR}/pcap:/captures
+
+  target-http:
+    image: hashicorp/http-echo:1.0.0
+    command: ["-listen=:5678", "-text=ok"]
+
+  target-web:
+    image: python:3.12-alpine
+    working_dir: /srv/www
+    command: ["python3", "-m", "http.server", "8080"]
+    volumes:
+      - ./targets/www:/srv/www:ro
+
+  target-tcp-echo:
+    image: alpine/socat:1.8.0.3
+    command: ["tcp-l:9001,fork,reuseaddr", "system:cat"]
+
+  target-udp-echo:
+    image: alpine/socat:1.8.0.3
+    command: ["udp-l:9002,fork,reuseaddr", "system:cat"]
+
+  target-dns:
+    image: coredns/coredns:1.12.1
+    command: ["-conf", "/etc/coredns/Corefile"]
+    volumes:
+      - ./targets/Corefile:/etc/coredns/Corefile:ro
+
+  upstream-socks:
+    image: serjs/go-socks5-proxy:latest
+    environment:
+      REQUIRE_AUTH: "false"
+
+  upstream-http:
+    build:
+      context: ../..
+      dockerfile: deploy/compose/Dockerfile.http-proxy
+
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    command: ["--config.file=/etc/prometheus/prometheus.yml"]
+    volumes:
+      - ${RUN_DIR}/compose-runtime/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+
+  grafana:
+    image: grafana/grafana:11.2.0
+    volumes:
+      - ./observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
+
+  netem-node:
+    build:
+      context: ../..
+      dockerfile: deploy/compose/Dockerfile.traffic
+    command: ["sleep", "infinity"]
+    cap_add: ["NET_ADMIN"]

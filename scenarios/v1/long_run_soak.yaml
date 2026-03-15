@@ -1,0 +1,47 @@
+id: long_run_soak
+version: 1
+description: Long-lived workload for memory, fd, and session leak detection.
+topology:
+  ingress: tun
+  debug_listener:
+    enabled: true
+    protocol: socks5
+    listen: 0.0.0.0:1080
+  upstream:
+    mode: direct
+traffic_model:
+  protocol: tcp
+  concurrency: 128
+  requests_per_second: 300
+  payload_bytes: 2048
+  duration_seconds: 3600
+network_profile:
+  latency_ms: 15
+  jitter_ms: 3
+  packet_loss_percent: 0.2
+  bandwidth_mbps: 100
+rule_profile:
+  mode: mixed
+  rules:
+    - action: proxy
+      match: domain_suffix=.soak.lab
+    - action: direct
+      match: ip_cidr=172.16.0.0/12
+dns_profile:
+  mode: forward
+  cache: true
+  upstream: 10.10.0.53:53
+observability_profile:
+  metrics_interval_seconds: 10
+  log_level: info
+  capture_packets: false
+  capture_interfaces: []
+assertions:
+  success_rate_min: 0.99
+  latency_p95_ms_max: 100
+  throughput_mbps_min: 40
+  active_sessions_max: 2048
+  rss_slope_bytes_per_minute_max: 5242880
+comparability:
+  mode: relaxed
+  baselines: [rust-core, sing-box]

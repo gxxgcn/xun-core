@@ -1,0 +1,18 @@
+service_name: core-under-test
+scenario_id: tun_tcp_basic
+target_label: rust-core
+listen_addr: 0.0.0.0:1090
+metrics_addr: 0.0.0.0:9000
+upstream_target: target-tcp-echo:9001
+log_level: info
+socks_debug_listener: 0.0.0.0:1080
+tun:
+  enabled: true
+  name: tun0
+upstream:
+  mode: direct
+  address:
+dns:
+  mode: forward
+  cache: true
+  upstream: target-dns:53

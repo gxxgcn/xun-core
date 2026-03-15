@@ -1,0 +1,45 @@
+id: tun_tcp_basic
+version: 1
+description: Basic TCP forwarding over TUN-style ingress with strict baseline comparison.
+topology:
+  ingress: tun
+  debug_listener:
+    enabled: true
+    protocol: socks5
+    listen: 0.0.0.0:1080
+  upstream:
+    mode: direct
+traffic_model:
+  protocol: tcp
+  concurrency: 32
+  requests_per_second: 200
+  payload_bytes: 1024
+network_profile:
+  latency_ms: 5
+  jitter_ms: 1
+  packet_loss_percent: 0.0
+  bandwidth_mbps: 200
+rule_profile:
+  mode: mixed
+  rules:
+    - action: proxy
+      match: domain_suffix=.lab.internal
+    - action: direct
+      match: ip_cidr=10.0.0.0/8
+dns_profile:
+  mode: forward
+  cache: true
+  upstream: 10.10.0.53:53
+observability_profile:
+  metrics_interval_seconds: 5
+  log_level: info
+  capture_packets: true
+  capture_interfaces: [tun0, eth0]
+assertions:
+  success_rate_min: 0.99
+  latency_p95_ms_max: 60
+  throughput_mbps_min: 50
+  active_sessions_max: 256
+comparability:
+  mode: strict
+  baselines: [rust-core, sing-box]

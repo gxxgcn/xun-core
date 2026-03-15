@@ -1,0 +1,38 @@
+[workspace]
+members = [
+    "harness",
+    "core/core-app",
+    "core/core-engine",
+    "core/core-observability",
+    "core/core-session",
+    "core/core-pipeline",
+]
+resolver = "2"
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+version = "0.1.0"
+
+[workspace.dependencies]
+anyhow = "1.0.98"
+axum = "0.8.4"
+chrono = { version = "0.4.42", features = ["serde"] }
+clap = { version = "4.5.48", features = ["derive", "env"] }
+hickory-proto = "0.25.2"
+hickory-resolver = { version = "0.25.2", features = ["system-config"] }
+hex = "0.4.3"
+prometheus = "0.14.0"
+reqwest = { version = "0.12.23", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+rustls = "0.23.31"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.145"
+serde_yaml = "0.9.34"
+sha2 = "0.10.9"
+shadowsocks = "1.24.0"
+tokio = { version = "1.47.1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time", "io-util"] }
+tokio-rustls = "0.26.4"
+tracing = "0.1.41"
+tracing-subscriber = { version = "0.3.20", features = ["env-filter", "fmt", "json"] }
+uuid = { version = "1.18.1", features = ["serde", "v4"] }
+webpki-roots = "1.0.3"

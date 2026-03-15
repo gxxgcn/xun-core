@@ -1,0 +1,44 @@
+id: weaknet_high_latency
+version: 1
+description: High latency and jitter test for baseline comparison.
+topology:
+  ingress: tun
+  debug_listener:
+    enabled: true
+    protocol: socks5
+    listen: 0.0.0.0:1080
+  upstream:
+    mode: http_connect
+    address: 10.10.0.31:8080
+traffic_model:
+  protocol: tcp
+  concurrency: 16
+  requests_per_second: 40
+  payload_bytes: 4096
+network_profile:
+  latency_ms: 120
+  jitter_ms: 40
+  packet_loss_percent: 1.5
+  bandwidth_mbps: 20
+rule_profile:
+  mode: proxy-only
+  rules:
+    - action: proxy
+      match: domain_suffix=.wan.lab
+dns_profile:
+  mode: forward
+  cache: false
+  upstream: 10.10.0.53:53
+observability_profile:
+  metrics_interval_seconds: 3
+  log_level: debug
+  capture_packets: true
+  capture_interfaces: [eth0]
+assertions:
+  success_rate_min: 0.9
+  latency_p95_ms_max: 300
+  throughput_mbps_min: 3
+  active_sessions_max: 128
+comparability:
+  mode: strict
+  baselines: [rust-core, sing-box]

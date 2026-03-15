@@ -1,0 +1,23 @@
+FROM debian:bookworm-slim
+
+ENV CARGO_HOME=/usr/local/cargo \
+    RUSTUP_HOME=/usr/local/rustup \
+    PATH=/usr/local/cargo/bin:${PATH}
+
+RUN apt-get -o Acquire::Retries=5 update && apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
+    build-essential \
+    ca-certificates \
+    curl \
+    libssl-dev \
+    pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY harness harness
+COPY core core
+RUN cargo build -p core-app --release
+RUN cp /src/target/release/core-app /usr/local/bin/core-app
+ENTRYPOINT ["core-app"]

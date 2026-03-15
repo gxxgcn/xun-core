@@ -1,0 +1,65 @@
+id: realnode_dns_ss
+version: 2
+description: Query public DNS through the sanitized SS airport node baseline, with a fallback upstream to verify whether 1.1.1.1 is the blocking path.
+execution:
+  mode: both
+  platform_targets: [linux-docker, macos-host]
+egress_mode: real_node
+node_fixture: SS-台湾 01
+route_policy: force_proxy
+env_scope: local_private_only
+parameter_set:
+  name: realnode-dns-ss
+  dial_timeout_ms: 8000
+  idle_timeout_ms: 15000
+  dns_cache_ttl_seconds: 30
+  max_inflight_sessions: 32
+workload:
+  kind: dns
+  domain: example.com
+public_target_profile:
+  kind: public_dns
+  url: udp://1.1.1.1:53
+topology:
+  ingress: socks
+  debug_listener:
+    enabled: true
+    protocol: socks5
+    listen: 0.0.0.0:1080
+  upstream:
+    mode: direct
+traffic_model:
+  protocol: dns
+  concurrency: 4
+  requests_per_second: 16
+  payload_bytes: 128
+  duration_seconds: 15
+network_profile:
+  latency_ms: 10
+  jitter_ms: 2
+  packet_loss_percent: 0.0
+  bandwidth_mbps: 50
+rule_profile:
+  mode: force-proxy
+  rules:
+    - action: proxy
+      match: protocol=dns
+dns_profile:
+  mode: proxy_udp
+  cache: false
+  upstream: 1.1.1.1:53
+  fallback_upstreams:
+    - 8.8.8.8:53
+observability_profile:
+  metrics_interval_seconds: 5
+  log_level: info
+  capture_packets: true
+  capture_interfaces: [eth0]
+assertions:
+  success_rate_min: 0.99
+  latency_p95_ms_max: 5000
+  throughput_mbps_min: 1
+  active_sessions_max: 32
+comparability:
+  mode: advisory
+  baselines: [rust-core, sing-box]

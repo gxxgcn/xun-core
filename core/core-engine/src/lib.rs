@@ -1,0 +1,1466 @@
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Result, anyhow, bail};
+use chrono::{DateTime, Utc};
+use core_observability::MetricsBundle;
+use core_pipeline::PipelineStage;
+use core_session::{SessionRegistry, SessionState, TerminationReason};
+use hickory_proto::op::Message;
+use hickory_proto::rr::RecordType;
+use hickory_resolver::system_conf::read_system_conf;
+use rustls::client::WebPkiServerVerifier;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha224};
+use shadowsocks::config::{ServerAddr as ShadowsocksServerAddr, ServerType};
+use shadowsocks::context::Context as ShadowsocksContext;
+use shadowsocks::crypto::CipherKind;
+use shadowsocks::net::UdpSocket as ShadowsocksUdpSocket;
+use shadowsocks::relay::socks5::Address as ShadowsocksAddress;
+use shadowsocks::relay::udprelay::ProxySocket as ShadowsocksProxySocket;
+use shadowsocks::{ProxyClientStream, ServerConfig as ShadowsocksServerConfig};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, copy_bidirectional};
+use tokio::net::{TcpStream, UdpSocket};
+use tokio_rustls::TlsConnector;
+use tracing::{info, warn};
+use uuid::Uuid;
+
+pub trait ProxyStream: AsyncRead + AsyncWrite + Unpin + Send {}
+
+impl<T> ProxyStream for T where T: AsyncRead + AsyncWrite + Unpin + Send {}
+
+pub type BoxedProxyStream = Box<dyn ProxyStream>;
+
+pub struct TrojanUdpTransport {
+    stream: BoxedProxyStream,
+    password_hash: String,
+    header_written: bool,
+}
+
+pub enum UdpUpstreamTransport {
+    Direct(UdpSocket),
+    Shadowsocks(ShadowsocksProxySocket<ShadowsocksUdpSocket>),
+    Trojan(TrojanUdpTransport),
+}
+
+impl UdpUpstreamTransport {
+    pub async fn send_to(&mut self, destination: &Destination, payload: &[u8]) -> Result<()> {
+        match self {
+            Self::Direct(socket) => {
+                let target_addr = resolve_destination(destination).await?;
+                socket.send_to(payload, target_addr).await?;
+                Ok(())
+            }
+            Self::Shadowsocks(socket) => {
+                let upstream_addr = destination_to_shadowsocks_address(destination);
+                socket.send(&upstream_addr, payload).await?;
+                Ok(())
+            }
+            Self::Trojan(transport) => {
+                let destination = normalize_trojan_destination(destination).await?;
+                if !transport.header_written {
+                    let packet = build_trojan_udp_handshake_packet(
+                        &transport.password_hash,
+                        &destination,
+                        payload,
+                    );
+                    transport.stream.write_all(&packet).await?;
+                    transport.header_written = true;
+                } else {
+                    let frame = build_trojan_udp_frame(&destination, payload);
+                    transport.stream.write_all(&frame).await?;
+                }
+                transport.stream.flush().await?;
+                Ok(())
+            }
+        }
+    }
+
+    pub async fn recv_from(&mut self, buffer: &mut [u8]) -> Result<(usize, Destination)> {
+        match self {
+            Self::Direct(socket) => {
+                let (size, src) = socket.recv_from(buffer).await?;
+                Ok((
+                    size,
+                    Destination {
+                        host: src.ip().to_string(),
+                        port: src.port(),
+                    },
+                ))
+            }
+            Self::Shadowsocks(socket) => {
+                let (size, upstream_addr, _) = socket.recv(buffer).await?;
+                Ok((
+                    size,
+                    Destination {
+                        host: upstream_addr.host(),
+                        port: upstream_addr.port(),
+                    },
+                ))
+            }
+            Self::Trojan(transport) => {
+                read_trojan_udp_frame(&mut transport.stream)
+                    .await
+                    .map(|(dest, payload)| {
+                        let size = payload.len().min(buffer.len());
+                        buffer[..size].copy_from_slice(&payload[..size]);
+                        (size, dest)
+                    })
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+struct SkipServerVerification {
+    delegate: Arc<dyn ServerCertVerifier>,
+}
+
+impl ServerCertVerifier for SkipServerVerification {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> std::result::Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        self.delegate.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        self.delegate.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.delegate.supported_verify_schemes()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CoreConfig {
+    pub service_name: String,
+    pub scenario_id: String,
+    pub target_label: String,
+    pub log_level: String,
+    pub listeners: ListenerConfig,
+    pub tun: TunConfig,
+    pub upstream: UpstreamConfig,
+    pub dns: DnsConfig,
+    pub routes: Vec<RouteRule>,
+    pub experiment: ExperimentTags,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ListenerConfig {
+    pub socks_addr: String,
+    pub metrics_addr: String,
+    pub dns_addr: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TunConfig {
+    pub enabled: bool,
+    pub name: String,
+    pub host_mode: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpstreamConfig {
+    pub mode: String,
+    pub address: Option<String>,
+    #[serde(default)]
+    pub node: Option<ProxyNodeConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProxyNodeConfig {
+    pub protocol: String,
+    pub server: String,
+    pub port: u16,
+    pub password: String,
+    #[serde(default)]
+    pub cipher: Option<String>,
+    #[serde(default)]
+    pub sni: Option<String>,
+    #[serde(default)]
+    pub skip_cert_verify: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DnsConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_dns_strategy")]
+    pub strategy: String,
+    #[serde(default)]
+    pub bootstrap: Vec<String>,
+    #[serde(default)]
+    pub servers: Vec<DnsServerConfig>,
+    #[serde(default)]
+    pub policy: DnsPolicyConfig,
+    #[serde(default)]
+    pub rules: Vec<DnsRuleConfig>,
+    #[serde(default)]
+    pub fake_ip: DnsFakeIpConfig,
+    pub mode: String,
+    pub upstream: String,
+    pub cache: bool,
+    pub ttl_seconds: Option<u64>,
+    #[serde(default)]
+    pub fallback_upstreams: Vec<String>,
+    #[serde(default = "default_true")]
+    pub prefer_system_resolvers: bool,
+    #[serde(default)]
+    pub ipv6: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct DnsServerConfig {
+    pub tag: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub address: Option<String>,
+    pub detour: Option<String>,
+    pub ipv6: Option<bool>,
+    pub skip_cert_verify: Option<bool>,
+    pub sni: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct DnsPolicyConfig {
+    #[serde(default = "default_true")]
+    pub cache: bool,
+    pub cache_ttl_seconds: Option<u64>,
+    #[serde(default)]
+    pub prefer_ipv6: bool,
+    #[serde(default = "default_true")]
+    pub prefer_system_resolvers: bool,
+    #[serde(default = "default_true")]
+    pub skip_private_resolvers_when_proxying: bool,
+    #[serde(default)]
+    pub fallback_enabled: bool,
+    #[serde(default)]
+    pub fallback_servers: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct DnsRuleConfig {
+    #[serde(rename = "match")]
+    pub matcher: Option<String>,
+    pub query_type: Option<String>,
+    pub server: Option<String>,
+    pub detour: Option<String>,
+    pub disable_ipv6: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct DnsFakeIpConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    pub range: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RouteRule {
+    pub action: String,
+    pub r#match: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedRoute {
+    pub route_decision: String,
+    pub upstream_mode: String,
+    pub upstream: UpstreamConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ExperimentTags {
+    pub parameter_set: Option<String>,
+    pub workload: Option<String>,
+    pub execution_mode: Option<String>,
+}
+
+impl Default for CoreConfig {
+    fn default() -> Self {
+        Self {
+            service_name: "xun-core".to_string(),
+            scenario_id: "dev".to_string(),
+            target_label: "rust-core".to_string(),
+            log_level: "info".to_string(),
+            listeners: ListenerConfig {
+                socks_addr: "127.0.0.1:1090".to_string(),
+                metrics_addr: "127.0.0.1:9000".to_string(),
+                dns_addr: "127.0.0.1:1053".to_string(),
+            },
+            tun: TunConfig {
+                enabled: false,
+                name: "tun0".to_string(),
+                host_mode: Some("disabled".to_string()),
+            },
+            upstream: UpstreamConfig {
+                mode: "direct".to_string(),
+                address: None,
+                node: None,
+            },
+            dns: DnsConfig {
+                enabled: true,
+                strategy: default_dns_strategy(),
+                bootstrap: vec![],
+                servers: vec![],
+                policy: DnsPolicyConfig {
+                    cache: true,
+                    cache_ttl_seconds: Some(30),
+                    prefer_ipv6: false,
+                    prefer_system_resolvers: true,
+                    skip_private_resolvers_when_proxying: true,
+                    fallback_enabled: true,
+                    fallback_servers: vec!["8.8.8.8:53".to_string()],
+                },
+                rules: vec![],
+                fake_ip: DnsFakeIpConfig {
+                    enabled: false,
+                    range: None,
+                },
+                mode: "direct_udp".to_string(),
+                upstream: "1.1.1.1:53".to_string(),
+                cache: true,
+                ttl_seconds: Some(30),
+                fallback_upstreams: vec!["8.8.8.8:53".to_string()],
+                prefer_system_resolvers: true,
+                ipv6: false,
+            },
+            routes: Vec::new(),
+            experiment: ExperimentTags::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Destination {
+    pub host: String,
+    pub port: u16,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum IngressKind {
+    SocksTcp,
+    SocksUdp,
+    Dns,
+    Tun,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionContext {
+    pub session_id: Uuid,
+    pub ingress: IngressKind,
+    pub protocol: String,
+    pub target: String,
+    pub route_decision: String,
+    pub upstream_mode: String,
+    pub started_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CachedDnsResponse {
+    pub response: Vec<u8>,
+    pub expires_at: Instant,
+}
+
+#[derive(Clone)]
+pub struct EngineState {
+    pub config: CoreConfig,
+    pub metrics: Arc<MetricsBundle>,
+    pub sessions: Arc<Mutex<SessionRegistry>>,
+    pub dns_cache: Arc<Mutex<HashMap<String, CachedDnsResponse>>>,
+}
+
+impl EngineState {
+    pub fn new(config: CoreConfig, metrics: Arc<MetricsBundle>) -> Self {
+        if config.tun.enabled {
+            warn!(
+                tun_name = %config.tun.name,
+                "TUN mode requested; interface management is scaffolded but packet forwarding is not enabled yet"
+            );
+        }
+        Self {
+            config,
+            metrics,
+            sessions: Arc::new(Mutex::new(SessionRegistry::default())),
+            dns_cache: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn status_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "service": self.config.service_name,
+            "scenario_id": self.config.scenario_id,
+            "tun_enabled": self.config.tun.enabled,
+            "tun_host_mode": self.config.tun.host_mode,
+            "upstream_mode": self.config.upstream.mode,
+            "experiment": self.config.experiment,
+            "listeners": {
+                "socks": self.config.listeners.socks_addr,
+                "dns": self.config.listeners.dns_addr,
+                "metrics": self.config.listeners.metrics_addr,
+            }
+        })
+    }
+
+    pub fn begin_session(
+        &self,
+        ingress: IngressKind,
+        protocol: &str,
+        target: String,
+        route_decision: &str,
+        upstream_mode: &str,
+    ) -> SessionContext {
+        let session_id = {
+            let mut registry = self.sessions.lock().expect("session registry lock");
+            let id = registry.start_session(
+                protocol,
+                target.clone(),
+                route_decision.to_string(),
+                upstream_mode.to_string(),
+            );
+            registry.set_state(id, SessionState::Classified);
+            self.metrics
+                .record_session_started(route_decision, upstream_mode);
+            self.metrics
+                .set_active_sessions(registry.snapshot().active_sessions);
+            id
+        };
+        SessionContext {
+            session_id,
+            ingress,
+            protocol: protocol.to_string(),
+            target,
+            route_decision: route_decision.to_string(),
+            upstream_mode: upstream_mode.to_string(),
+            started_at: Utc::now(),
+        }
+    }
+
+    pub fn close_session(&self, session_id: Uuid, reason: TerminationReason) {
+        let mut registry = self.sessions.lock().expect("session registry lock");
+        let labels = registry
+            .labels_for(session_id)
+            .unwrap_or_else(|| ("unknown".to_string(), "unknown".to_string()));
+        registry.set_state(session_id, SessionState::Closed);
+        registry.finish_session(session_id);
+        self.metrics
+            .record_session_closed(reason, &labels.0, &labels.1);
+        self.metrics
+            .set_active_sessions(registry.snapshot().active_sessions);
+    }
+
+    pub fn resolve_route(&self, destination: &Destination, _protocol: &str) -> ResolvedRoute {
+        for rule in &self.config.routes {
+            if route_rule_matches(rule, destination) {
+                return resolved_route_for_rule(&self.config.upstream, rule);
+            }
+        }
+        ResolvedRoute {
+            route_decision: "proxy".to_string(),
+            upstream_mode: self.config.upstream.mode.clone(),
+            upstream: self.config.upstream.clone(),
+        }
+    }
+}
+
+fn route_rule_matches(rule: &RouteRule, destination: &Destination) -> bool {
+    let matcher = rule.r#match.trim().to_ascii_lowercase();
+    if matcher == "match-all" || matcher == "match" {
+        return true;
+    }
+    if let Some(value) = matcher.strip_prefix("domain-suffix:") {
+        return destination.host.to_ascii_lowercase().ends_with(value);
+    }
+    if let Some(value) = matcher.strip_prefix("domain:") {
+        return destination.host.eq_ignore_ascii_case(value);
+    }
+    if let Some(value) = matcher.strip_prefix("port:") {
+        return value.parse::<u16>().ok() == Some(destination.port);
+    }
+    false
+}
+
+fn resolved_route_for_rule(upstream: &UpstreamConfig, rule: &RouteRule) -> ResolvedRoute {
+    match rule.action.as_str() {
+        "direct" => ResolvedRoute {
+            route_decision: "direct".to_string(),
+            upstream_mode: "direct".to_string(),
+            upstream: UpstreamConfig {
+                mode: "direct".to_string(),
+                address: None,
+                node: None,
+            },
+        },
+        "reject" => ResolvedRoute {
+            route_decision: "reject".to_string(),
+            upstream_mode: "reject".to_string(),
+            upstream: UpstreamConfig {
+                mode: "reject".to_string(),
+                address: None,
+                node: None,
+            },
+        },
+        _ => ResolvedRoute {
+            route_decision: "proxy".to_string(),
+            upstream_mode: upstream.mode.clone(),
+            upstream: upstream.clone(),
+        },
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_dns_strategy() -> String {
+    "system_first".to_string()
+}
+
+pub fn dns_upstream_candidates(config: &DnsConfig) -> Vec<String> {
+    let mut upstreams = Vec::new();
+    let proxy_dns = matches!(config.mode.as_str(), "proxy_udp" | "proxy_tcp" | "fallback");
+    let prefer_system = config.policy.prefer_system_resolvers || config.prefer_system_resolvers;
+    let skip_private = config.policy.skip_private_resolvers_when_proxying;
+    if prefer_system {
+        if let Ok((resolver_config, _)) = read_system_conf() {
+            for nameserver in resolver_config.name_servers() {
+                let addr = nameserver.socket_addr;
+                if !config.ipv6 && addr.is_ipv6() {
+                    continue;
+                }
+                if proxy_dns && skip_private && socket_addr_is_privateish(addr) {
+                    continue;
+                }
+                upstreams.push(addr.to_string());
+            }
+        }
+    }
+    if !config.servers.is_empty() {
+        for server in &config.servers {
+            if let Some(address) = &server.address {
+                upstreams.push(address.clone());
+            } else if server.kind == "system" {
+                upstreams.push("system".to_string());
+            }
+        }
+    }
+    if !config.upstream.trim().is_empty() {
+        upstreams.push(config.upstream.clone());
+    }
+    if config.policy.fallback_enabled || !config.fallback_upstreams.is_empty() {
+        upstreams.extend(config.policy.fallback_servers.iter().cloned());
+        upstreams.extend(config.fallback_upstreams.iter().cloned());
+    }
+    upstreams.sort();
+    upstreams.dedup();
+    upstreams
+}
+
+fn socket_addr_is_privateish(addr: SocketAddr) -> bool {
+    match addr.ip() {
+        IpAddr::V4(ip) => {
+            ip.is_private() || ip.is_loopback() || ip.is_link_local() || ip.is_broadcast()
+        }
+        IpAddr::V6(ip) => ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local(),
+    }
+}
+
+pub async fn read_destination(stream: &mut TcpStream, atyp: u8) -> Result<Destination> {
+    let host = match atyp {
+        1 => {
+            let mut addr = [0u8; 4];
+            stream.read_exact(&mut addr).await?;
+            IpAddr::V4(Ipv4Addr::from(addr)).to_string()
+        }
+        3 => {
+            let mut len = [0u8; 1];
+            stream.read_exact(&mut len).await?;
+            let mut host = vec![0u8; len[0] as usize];
+            stream.read_exact(&mut host).await?;
+            String::from_utf8(host)?
+        }
+        4 => {
+            let mut addr = [0u8; 16];
+            stream.read_exact(&mut addr).await?;
+            IpAddr::from(addr).to_string()
+        }
+        _ => bail!("unsupported address type {}", atyp),
+    };
+    let mut port = [0u8; 2];
+    stream.read_exact(&mut port).await?;
+    Ok(Destination {
+        host,
+        port: u16::from_be_bytes(port),
+    })
+}
+
+pub async fn send_socks_reply(stream: &mut TcpStream, code: u8, addr: &SocketAddr) -> Result<()> {
+    match addr.ip() {
+        IpAddr::V4(ip) => {
+            let mut reply = vec![5, code, 0, 1];
+            reply.extend_from_slice(&ip.octets());
+            reply.extend_from_slice(&addr.port().to_be_bytes());
+            stream.write_all(&reply).await?;
+        }
+        IpAddr::V6(ip) => {
+            let mut reply = vec![5, code, 0, 4];
+            reply.extend_from_slice(&ip.octets());
+            reply.extend_from_slice(&addr.port().to_be_bytes());
+            stream.write_all(&reply).await?;
+        }
+    }
+    Ok(())
+}
+
+pub async fn connect_via_upstream(
+    upstream: &UpstreamConfig,
+    destination: &Destination,
+) -> Result<BoxedProxyStream> {
+    match upstream.mode.as_str() {
+        "direct" => TcpStream::connect(format!("{}:{}", destination.host, destination.port))
+            .await
+            .map(|stream| Box::new(stream) as BoxedProxyStream)
+            .map_err(Into::into),
+        "socks5" => {
+            let upstream_addr = upstream
+                .address
+                .as_ref()
+                .ok_or_else(|| anyhow!("socks5 upstream requires address"))?;
+            let mut stream = TcpStream::connect(upstream_addr).await?;
+            stream.write_all(&[5, 1, 0]).await?;
+            let mut auth = [0u8; 2];
+            stream.read_exact(&mut auth).await?;
+            if auth != [5, 0] {
+                bail!("upstream socks5 auth negotiation failed");
+            }
+            let host = destination.host.as_bytes();
+            let mut request = vec![5, 1, 0, 3, host.len() as u8];
+            request.extend_from_slice(host);
+            request.extend_from_slice(&destination.port.to_be_bytes());
+            stream.write_all(&request).await?;
+            let mut header = [0u8; 4];
+            stream.read_exact(&mut header).await?;
+            if header[1] != 0 {
+                bail!("upstream socks5 connect failed with code {}", header[1]);
+            }
+            consume_socks_bound_addr(&mut stream, header[3]).await?;
+            Ok(Box::new(stream))
+        }
+        "http_connect" => {
+            let upstream_addr = upstream
+                .address
+                .as_ref()
+                .ok_or_else(|| anyhow!("http_connect upstream requires address"))?;
+            let mut stream = TcpStream::connect(upstream_addr).await?;
+            let request = format!(
+                "CONNECT {}:{} HTTP/1.1\r\nHost: {}:{}\r\n\r\n",
+                destination.host, destination.port, destination.host, destination.port
+            );
+            stream.write_all(request.as_bytes()).await?;
+            let mut response = Vec::new();
+            let mut buf = [0u8; 1024];
+            loop {
+                let read = stream.read(&mut buf).await?;
+                if read == 0 {
+                    break;
+                }
+                response.extend_from_slice(&buf[..read]);
+                if response.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let response = String::from_utf8_lossy(&response);
+            if !response.starts_with("HTTP/1.1 200") && !response.starts_with("HTTP/1.0 200") {
+                bail!(
+                    "http connect failed: {}",
+                    response.lines().next().unwrap_or("unknown")
+                );
+            }
+            Ok(Box::new(stream))
+        }
+        "trojan" => {
+            let node = upstream
+                .node
+                .as_ref()
+                .ok_or_else(|| anyhow!("trojan upstream requires node config"))?;
+            connect_via_trojan(node, destination).await
+        }
+        "ss" => {
+            let node = upstream
+                .node
+                .as_ref()
+                .ok_or_else(|| anyhow!("ss upstream requires node config"))?;
+            connect_via_shadowsocks(node, destination).await
+        }
+        other => bail!("unsupported upstream mode {}", other),
+    }
+}
+
+pub async fn connect_udp_via_upstream(
+    upstream: &UpstreamConfig,
+    destination: Option<&Destination>,
+) -> Result<UdpUpstreamTransport> {
+    match upstream.mode.as_str() {
+        "direct" => Ok(UdpUpstreamTransport::Direct(
+            UdpSocket::bind("0.0.0.0:0").await?,
+        )),
+        "ss" => {
+            let node = upstream
+                .node
+                .as_ref()
+                .ok_or_else(|| anyhow!("ss udp upstream requires node config"))?;
+            let method = parse_shadowsocks_cipher(node)?;
+            let server = build_shadowsocks_server_config(node, method)?;
+            let socket = ShadowsocksProxySocket::<ShadowsocksUdpSocket>::connect(
+                ShadowsocksContext::new_shared(ServerType::Local),
+                &server,
+            )
+            .await?;
+            Ok(UdpUpstreamTransport::Shadowsocks(socket))
+        }
+        "trojan" => {
+            let node = upstream
+                .node
+                .as_ref()
+                .ok_or_else(|| anyhow!("trojan udp upstream requires node config"))?;
+            let _destination =
+                destination.ok_or_else(|| anyhow!("trojan udp upstream requires destination"))?;
+            let transport = connect_via_trojan_udp_associate(node).await?;
+            Ok(UdpUpstreamTransport::Trojan(transport))
+        }
+        other => bail!("unsupported udp upstream mode {}", other),
+    }
+}
+
+pub fn parse_destination(input: &str) -> Result<Destination> {
+    let mut parts = input.rsplitn(2, ':');
+    let port = parts
+        .next()
+        .ok_or_else(|| anyhow!("missing port in destination {input}"))?
+        .parse::<u16>()
+        .map_err(|_| anyhow!("invalid port in destination {input}"))?;
+    let host = parts
+        .next()
+        .ok_or_else(|| anyhow!("missing host in destination {input}"))?;
+    Ok(Destination {
+        host: host.trim_matches(['[', ']']).to_string(),
+        port,
+    })
+}
+
+async fn connect_via_trojan(
+    node: &ProxyNodeConfig,
+    destination: &Destination,
+) -> Result<BoxedProxyStream> {
+    let tcp = TcpStream::connect(format!("{}:{}", node.server, node.port)).await?;
+    let connector = build_tls_connector(node)?;
+    let server_name = ServerName::try_from(
+        node.sni
+            .as_deref()
+            .unwrap_or(node.server.as_str())
+            .to_string(),
+    )
+    .map_err(|_| anyhow!("invalid trojan server name"))?;
+    let mut stream = connector.connect(server_name, tcp).await?;
+    let password_hash = hex::encode(Sha224::digest(node.password.as_bytes()));
+    let request = build_trojan_request(&password_hash, 0x01, destination);
+    stream.write_all(&request).await?;
+    Ok(Box::new(stream))
+}
+
+pub async fn connect_via_trojan_udp_associate(
+    node: &ProxyNodeConfig,
+) -> Result<TrojanUdpTransport> {
+    let tcp = TcpStream::connect(format!("{}:{}", node.server, node.port)).await?;
+    let connector = build_tls_connector(node)?;
+    let server_name = ServerName::try_from(
+        node.sni
+            .as_deref()
+            .unwrap_or(node.server.as_str())
+            .to_string(),
+    )
+    .map_err(|_| anyhow!("invalid trojan server name"))?;
+    let stream = connector.connect(server_name, tcp).await?;
+    let password_hash = hex::encode(Sha224::digest(node.password.as_bytes()));
+    Ok(TrojanUdpTransport {
+        stream: Box::new(stream),
+        password_hash,
+        header_written: false,
+    })
+}
+
+async fn connect_via_shadowsocks(
+    node: &ProxyNodeConfig,
+    destination: &Destination,
+) -> Result<BoxedProxyStream> {
+    let method = parse_shadowsocks_cipher(node)?;
+    let server = build_shadowsocks_server_config(node, method)?;
+    let address = destination_to_shadowsocks_address(destination);
+    let context = ShadowsocksContext::new_shared(ServerType::Local);
+    let stream = ProxyClientStream::connect(context, &server, address).await?;
+    Ok(Box::new(stream))
+}
+
+fn build_tls_connector(node: &ProxyNodeConfig) -> Result<TlsConnector> {
+    let mut roots = RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let config = if node.skip_cert_verify {
+        let verifier = WebPkiServerVerifier::builder(Arc::new(roots.clone())).build()?;
+        ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(SkipServerVerification {
+                delegate: verifier,
+            }))
+            .with_no_client_auth()
+    } else {
+        ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth()
+    };
+    Ok(TlsConnector::from(Arc::new(config)))
+}
+
+pub fn build_shadowsocks_server_config(
+    node: &ProxyNodeConfig,
+    method: CipherKind,
+) -> Result<ShadowsocksServerConfig> {
+    let server_addr: ShadowsocksServerAddr = format!("{}:{}", node.server, node.port)
+        .parse()
+        .map_err(|_| {
+            anyhow!(
+                "invalid shadowsocks server address {}:{}",
+                node.server,
+                node.port
+            )
+        })?;
+    ShadowsocksServerConfig::new(server_addr, node.password.clone(), method)
+        .map_err(|err| anyhow!("invalid shadowsocks server config: {err}"))
+}
+
+pub fn destination_to_shadowsocks_address(destination: &Destination) -> ShadowsocksAddress {
+    destination
+        .host
+        .parse::<IpAddr>()
+        .map(|ip| ShadowsocksAddress::from(SocketAddr::new(ip, destination.port)))
+        .unwrap_or_else(|_| ShadowsocksAddress::from((destination.host.clone(), destination.port)))
+}
+
+pub fn parse_shadowsocks_cipher(node: &ProxyNodeConfig) -> Result<CipherKind> {
+    let cipher = node
+        .cipher
+        .as_deref()
+        .ok_or_else(|| anyhow!("ss upstream requires cipher"))?;
+    cipher
+        .parse::<CipherKind>()
+        .map_err(|_| anyhow!("unsupported shadowsocks cipher {cipher}"))
+}
+
+fn build_trojan_request(password_hash: &str, command: u8, destination: &Destination) -> Vec<u8> {
+    let mut request = Vec::with_capacity(80 + destination.host.len());
+    request.extend_from_slice(password_hash.as_bytes());
+    request.extend_from_slice(b"\r\n");
+    request.push(command);
+    request.extend_from_slice(&encode_socks_addr(destination));
+    request.extend_from_slice(b"\r\n");
+    request
+}
+
+async fn normalize_trojan_destination(destination: &Destination) -> Result<Destination> {
+    let resolved = resolve_destination(destination).await?;
+    Ok(Destination {
+        host: resolved.ip().to_string(),
+        port: resolved.port(),
+    })
+}
+
+pub fn build_trojan_udp_frame(destination: &Destination, payload: &[u8]) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(encode_socks_addr(destination).len() + payload.len() + 4);
+    frame.extend_from_slice(&encode_socks_addr(destination));
+    frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    frame.extend_from_slice(b"\r\n");
+    frame.extend_from_slice(payload);
+    frame
+}
+
+pub fn build_trojan_udp_handshake_packet(
+    password_hash: &str,
+    destination: &Destination,
+    payload: &[u8],
+) -> Vec<u8> {
+    let frame = build_trojan_udp_frame(destination, payload);
+    let mut packet = Vec::with_capacity(
+        password_hash.len() + encode_socks_addr(destination).len() * 2 + payload.len() + 9,
+    );
+    packet.extend_from_slice(password_hash.as_bytes());
+    packet.extend_from_slice(b"\r\n");
+    packet.push(0x03);
+    packet.extend_from_slice(&encode_socks_addr(destination));
+    packet.extend_from_slice(b"\r\n");
+    packet.extend_from_slice(&frame);
+    packet
+}
+
+pub async fn read_trojan_udp_frame<R>(reader: &mut R) -> Result<(Destination, Vec<u8>)>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut atyp = [0u8; 1];
+    reader.read_exact(&mut atyp).await?;
+    let destination = match atyp[0] {
+        1 => {
+            let mut addr = [0u8; 4];
+            reader.read_exact(&mut addr).await?;
+            let mut port = [0u8; 2];
+            reader.read_exact(&mut port).await?;
+            Destination {
+                host: IpAddr::V4(Ipv4Addr::from(addr)).to_string(),
+                port: u16::from_be_bytes(port),
+            }
+        }
+        3 => {
+            let mut len = [0u8; 1];
+            reader.read_exact(&mut len).await?;
+            let mut host = vec![0u8; len[0] as usize];
+            reader.read_exact(&mut host).await?;
+            let mut port = [0u8; 2];
+            reader.read_exact(&mut port).await?;
+            Destination {
+                host: String::from_utf8(host)?,
+                port: u16::from_be_bytes(port),
+            }
+        }
+        4 => {
+            let mut addr = [0u8; 16];
+            reader.read_exact(&mut addr).await?;
+            let mut port = [0u8; 2];
+            reader.read_exact(&mut port).await?;
+            Destination {
+                host: IpAddr::from(addr).to_string(),
+                port: u16::from_be_bytes(port),
+            }
+        }
+        other => bail!("unsupported trojan udp atyp {}", other),
+    };
+    let mut len = [0u8; 2];
+    reader.read_exact(&mut len).await?;
+    let payload_len = u16::from_be_bytes(len) as usize;
+    let mut crlf = [0u8; 2];
+    reader.read_exact(&mut crlf).await?;
+    if crlf != *b"\r\n" {
+        bail!("invalid trojan udp frame terminator");
+    }
+    let mut payload = vec![0u8; payload_len];
+    reader.read_exact(&mut payload).await?;
+    Ok((destination, payload))
+}
+
+fn encode_socks_addr(destination: &Destination) -> Vec<u8> {
+    if let Ok(ip) = destination.host.parse::<IpAddr>() {
+        match ip {
+            IpAddr::V4(ip) => {
+                let mut out = vec![0x01];
+                out.extend_from_slice(&ip.octets());
+                out.extend_from_slice(&destination.port.to_be_bytes());
+                out
+            }
+            IpAddr::V6(ip) => {
+                let mut out = vec![0x04];
+                out.extend_from_slice(&ip.octets());
+                out.extend_from_slice(&destination.port.to_be_bytes());
+                out
+            }
+        }
+    } else {
+        let host = destination.host.as_bytes();
+        let mut out = vec![0x03, host.len() as u8];
+        out.extend_from_slice(host);
+        out.extend_from_slice(&destination.port.to_be_bytes());
+        out
+    }
+}
+
+pub async fn consume_socks_bound_addr(stream: &mut TcpStream, atyp: u8) -> Result<()> {
+    match atyp {
+        1 => {
+            let mut discard = [0u8; 6];
+            stream.read_exact(&mut discard).await?;
+        }
+        3 => {
+            let mut len = [0u8; 1];
+            stream.read_exact(&mut len).await?;
+            let mut discard = vec![0u8; len[0] as usize + 2];
+            stream.read_exact(&mut discard).await?;
+        }
+        4 => {
+            let mut discard = [0u8; 18];
+            stream.read_exact(&mut discard).await?;
+        }
+        _ => bail!("unsupported socks address type {}", atyp),
+    }
+    Ok(())
+}
+
+pub fn parse_socks5_udp_packet(packet: &[u8]) -> Result<(Destination, &[u8])> {
+    if packet.len() < 10 || packet[2] != 0 {
+        bail!("invalid socks5 udp packet");
+    }
+    let atyp = packet[3];
+    let mut offset = 4;
+    let host = match atyp {
+        1 => {
+            let bytes: [u8; 4] = packet[offset..offset + 4].try_into()?;
+            offset += 4;
+            IpAddr::V4(Ipv4Addr::from(bytes)).to_string()
+        }
+        3 => {
+            let len = packet[offset] as usize;
+            offset += 1;
+            let host = String::from_utf8(packet[offset..offset + len].to_vec())?;
+            offset += len;
+            host
+        }
+        4 => {
+            let bytes: [u8; 16] = packet[offset..offset + 16].try_into()?;
+            offset += 16;
+            IpAddr::from(bytes).to_string()
+        }
+        _ => bail!("unsupported udp atyp {}", atyp),
+    };
+    let port = u16::from_be_bytes(packet[offset..offset + 2].try_into()?);
+    offset += 2;
+    Ok((Destination { host, port }, &packet[offset..]))
+}
+
+pub fn build_socks5_udp_packet(destination: &Destination, payload: &[u8]) -> Result<Vec<u8>> {
+    let mut packet = vec![0u8, 0u8, 0u8, 0x03];
+    packet.push(destination.host.len() as u8);
+    packet.extend_from_slice(destination.host.as_bytes());
+    packet.extend_from_slice(&destination.port.to_be_bytes());
+    packet.extend_from_slice(payload);
+    Ok(packet)
+}
+
+pub async fn resolve_destination(destination: &Destination) -> Result<SocketAddr> {
+    let mut resolved =
+        tokio::net::lookup_host(format!("{}:{}", destination.host, destination.port)).await?;
+    resolved.next().ok_or_else(|| {
+        anyhow!(
+            "failed to resolve {}:{}",
+            destination.host,
+            destination.port
+        )
+    })
+}
+
+pub fn rewrite_dns_id(packet: &[u8], id: u16) -> Result<Vec<u8>> {
+    let mut cloned = packet.to_vec();
+    cloned[..2].copy_from_slice(&id.to_be_bytes());
+    Ok(cloned)
+}
+
+pub fn dns_ttl_seconds(packet: &[u8]) -> Option<u64> {
+    let message = Message::from_vec(packet).ok()?;
+    message
+        .answers()
+        .iter()
+        .map(|answer| answer.ttl() as u64)
+        .min()
+        .or_else(|| {
+            if message
+                .queries()
+                .first()
+                .map(|query| query.query_type() == RecordType::A)
+                .unwrap_or(false)
+            {
+                Some(30)
+            } else {
+                None
+            }
+        })
+}
+
+pub async fn relay_tcp_streams(
+    state: &EngineState,
+    session_id: Uuid,
+    route_decision: &str,
+    upstream_mode: &str,
+    stream: &mut TcpStream,
+    outbound: &mut BoxedProxyStream,
+    protocol: &str,
+) -> Result<()> {
+    let (from_client, from_upstream) = copy_bidirectional(stream, outbound).await?;
+    state.metrics.record_flow_bytes(
+        protocol,
+        "ingress",
+        route_decision,
+        upstream_mode,
+        from_client,
+    );
+    state.metrics.record_flow_bytes(
+        protocol,
+        "egress",
+        route_decision,
+        upstream_mode,
+        from_upstream,
+    );
+    state.metrics.record_pipeline(
+        PipelineStage::EgressTx,
+        protocol,
+        route_decision,
+        upstream_mode,
+        from_upstream,
+        0.1,
+        None,
+    );
+    state.close_session(session_id, TerminationReason::Normal);
+    Ok(())
+}
+
+pub fn record_tcp_connect_start(
+    state: &EngineState,
+    protocol: &str,
+    route_decision: &str,
+    upstream_mode: &str,
+) {
+    state.metrics.record_pipeline(
+        PipelineStage::IngressRx,
+        protocol,
+        route_decision,
+        upstream_mode,
+        0,
+        0.1,
+        None,
+    );
+    state.metrics.record_pipeline(
+        PipelineStage::Classify,
+        protocol,
+        route_decision,
+        upstream_mode,
+        0,
+        0.1,
+        None,
+    );
+    state.metrics.record_pipeline(
+        PipelineStage::RouteMatch,
+        protocol,
+        route_decision,
+        upstream_mode,
+        0,
+        0.1,
+        None,
+    );
+}
+
+pub fn mark_connected(state: &EngineState, session_id: Uuid) {
+    let mut registry = state.sessions.lock().expect("session registry lock");
+    registry.set_state(session_id, SessionState::Connected);
+    registry.set_state(session_id, SessionState::Active);
+    state
+        .metrics
+        .set_active_sessions(registry.snapshot().active_sessions);
+}
+
+pub fn cache_dns_response(
+    cache: &Arc<Mutex<HashMap<String, CachedDnsResponse>>>,
+    key: String,
+    response: Vec<u8>,
+    ttl_seconds: u64,
+) {
+    cache.lock().expect("dns cache lock").insert(
+        key,
+        CachedDnsResponse {
+            response,
+            expires_at: Instant::now() + Duration::from_secs(ttl_seconds.max(1)),
+        },
+    );
+}
+
+pub fn fetch_cached_dns_response(
+    cache: &Arc<Mutex<HashMap<String, CachedDnsResponse>>>,
+    key: &str,
+) -> Option<CachedDnsResponse> {
+    cache
+        .lock()
+        .expect("dns cache lock")
+        .get(key)
+        .filter(|entry| entry.expires_at > Instant::now())
+        .cloned()
+}
+
+pub fn log_startup(state: &EngineState) {
+    info!(
+        service = %state.config.service_name,
+        scenario_id = %state.config.scenario_id,
+        workload = ?state.config.experiment.workload,
+        parameter_set = ?state.config.experiment.parameter_set,
+        "engine state initialized"
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::SocketAddr;
+    use std::sync::Arc;
+
+    use shadowsocks::ProxyListener;
+    use shadowsocks::config::ServerType;
+    use shadowsocks::context::Context as ShadowsocksContext;
+    use shadowsocks::crypto::CipherKind;
+    use shadowsocks::relay::tcprelay::proxy_stream::ProxyServerStream;
+    use shadowsocks::relay::tcprelay::utils::{copy_from_encrypted, copy_to_encrypted};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn trojan_request_contains_password_hash_and_target_addr() {
+        let destination = Destination {
+            host: "example.com".to_string(),
+            port: 443,
+        };
+        let request = build_trojan_request("deadbeef", 0x01, &destination);
+        assert!(request.starts_with(b"deadbeef\r\n\x01"));
+        assert!(request.ends_with(b"\r\n"));
+        assert!(
+            request
+                .windows("example.com".len())
+                .any(|w| w == b"example.com")
+        );
+    }
+
+    #[test]
+    fn parses_supported_shadowsocks_cipher() {
+        let node = ProxyNodeConfig {
+            protocol: "ss".to_string(),
+            server: "127.0.0.1".to_string(),
+            port: 8388,
+            password: "secret".to_string(),
+            cipher: Some("aes-128-gcm".to_string()),
+            sni: None,
+            skip_cert_verify: false,
+        };
+        let cipher = parse_shadowsocks_cipher(&node).expect("cipher should parse");
+        assert_eq!(cipher, CipherKind::AES_128_GCM);
+    }
+
+    #[test]
+    fn dns_cache_roundtrip() {
+        let cache = Arc::new(Mutex::new(HashMap::new()));
+        cache_dns_response(&cache, "example".into(), vec![1, 2, 3], 30);
+        let cached = fetch_cached_dns_response(&cache, "example").expect("cached");
+        assert_eq!(cached.response, vec![1, 2, 3]);
+    }
+
+    #[tokio::test]
+    async fn shadowsocks_upstream_relays_tcp_payload() {
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind target");
+        let target_addr = target_listener.local_addr().expect("target addr");
+        tokio::spawn(async move {
+            let (mut socket, _) = target_listener.accept().await.expect("accept target");
+            let mut buffer = [0u8; 128];
+            let size = socket.read(&mut buffer).await.expect("read target");
+            socket
+                .write_all(&buffer[..size])
+                .await
+                .expect("write target");
+        });
+
+        let ss_addr: SocketAddr = "127.0.0.1:0".parse().expect("parse ss addr");
+        let server_cfg = Arc::new(
+            ShadowsocksServerConfig::new(ss_addr, "p$p", CipherKind::AES_128_GCM)
+                .expect("ss server cfg"),
+        );
+        let ctx_server = ShadowsocksContext::new_shared(ServerType::Server);
+        let listener = ProxyListener::bind(ctx_server, &server_cfg)
+            .await
+            .expect("bind ss listener");
+        let listener_addr = listener.local_addr().expect("listener addr");
+        let server_method = server_cfg.method();
+        tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.expect("accept ss");
+                tokio::spawn(handle_ss_server_connection(server_method, stream));
+            }
+        });
+
+        let destination = Destination {
+            host: target_addr.ip().to_string(),
+            port: target_addr.port(),
+        };
+        let upstream = UpstreamConfig {
+            mode: "ss".to_string(),
+            address: None,
+            node: Some(ProxyNodeConfig {
+                protocol: "ss".to_string(),
+                server: listener_addr.ip().to_string(),
+                port: listener_addr.port(),
+                password: "p$p".to_string(),
+                cipher: Some("aes-128-gcm".to_string()),
+                sni: None,
+                skip_cert_verify: false,
+            }),
+        };
+
+        let mut upstream_stream = connect_via_upstream(&upstream, &destination)
+            .await
+            .expect("connect via ss");
+        upstream_stream
+            .write_all(b"ping")
+            .await
+            .expect("write upstream");
+        upstream_stream.shutdown().await.expect("shutdown upstream");
+
+        let mut response = Vec::new();
+        upstream_stream
+            .read_to_end(&mut response)
+            .await
+            .expect("read upstream");
+        assert_eq!(response, b"ping");
+    }
+
+    #[tokio::test]
+    async fn trojan_udp_frame_roundtrip() {
+        let destination = Destination {
+            host: "example.com".to_string(),
+            port: 5353,
+        };
+        let payload = b"hello-udp";
+        let frame = build_trojan_udp_frame(&destination, payload);
+        let (mut writer, mut reader) = tokio::io::duplex(256);
+        writer.write_all(&frame).await.expect("write frame");
+        drop(writer);
+        let (decoded_destination, decoded_payload) = read_trojan_udp_frame(&mut reader)
+            .await
+            .expect("decode frame");
+        assert_eq!(decoded_destination.host, destination.host);
+        assert_eq!(decoded_destination.port, destination.port);
+        assert_eq!(decoded_payload, payload);
+    }
+
+    #[test]
+    fn trojan_udp_handshake_packet_includes_first_payload() {
+        let destination = Destination {
+            host: "1.2.3.4".to_string(),
+            port: 9002,
+        };
+        let packet = build_trojan_udp_handshake_packet("deadbeef", &destination, b"ping");
+        let expected_request = build_trojan_request("deadbeef", 0x03, &destination);
+        let expected_frame = build_trojan_udp_frame(&destination, b"ping");
+        assert!(packet.starts_with(&expected_request));
+        assert!(packet.ends_with(&expected_frame));
+    }
+
+    #[test]
+    fn resolve_route_honors_direct_reject_and_proxy() {
+        let metrics = Arc::new(MetricsBundle::new("rust-core", "route-test").expect("metrics"));
+        let state = EngineState::new(
+            CoreConfig {
+                upstream: UpstreamConfig {
+                    mode: "trojan".to_string(),
+                    address: None,
+                    node: Some(ProxyNodeConfig {
+                        protocol: "trojan".to_string(),
+                        server: "example.com".to_string(),
+                        port: 443,
+                        password: "secret".to_string(),
+                        cipher: None,
+                        sni: Some("example.com".to_string()),
+                        skip_cert_verify: true,
+                    }),
+                },
+                routes: vec![
+                    RouteRule {
+                        action: "direct".to_string(),
+                        r#match: "domain-suffix:local.test".to_string(),
+                    },
+                    RouteRule {
+                        action: "reject".to_string(),
+                        r#match: "domain:blocked.test".to_string(),
+                    },
+                    RouteRule {
+                        action: "proxy".to_string(),
+                        r#match: "match-all".to_string(),
+                    },
+                ],
+                ..CoreConfig::default()
+            },
+            metrics,
+        );
+
+        let direct = state.resolve_route(
+            &Destination {
+                host: "svc.local.test".to_string(),
+                port: 443,
+            },
+            "tcp",
+        );
+        assert_eq!(direct.route_decision, "direct");
+        assert_eq!(direct.upstream_mode, "direct");
+
+        let reject = state.resolve_route(
+            &Destination {
+                host: "blocked.test".to_string(),
+                port: 443,
+            },
+            "tcp",
+        );
+        assert_eq!(reject.route_decision, "reject");
+        assert_eq!(reject.upstream_mode, "reject");
+
+        let proxy = state.resolve_route(
+            &Destination {
+                host: "public.example".to_string(),
+                port: 443,
+            },
+            "tcp",
+        );
+        assert_eq!(proxy.route_decision, "proxy");
+        assert_eq!(proxy.upstream_mode, "trojan");
+    }
+
+    async fn handle_ss_server_connection(
+        method: CipherKind,
+        mut stream: ProxyServerStream<TcpStream>,
+    ) {
+        let target = stream.handshake().await.expect("ss handshake");
+        let mut remote = match target {
+            ShadowsocksAddress::SocketAddress(addr) => {
+                TcpStream::connect(addr).await.expect("connect remote")
+            }
+            ShadowsocksAddress::DomainNameAddress(domain, port) => {
+                TcpStream::connect((domain.as_str(), port))
+                    .await
+                    .expect("connect remote")
+            }
+        };
+        let (mut sr, mut sw) = tokio::io::split(stream);
+        let (mut rr, mut rw) = remote.split();
+        let l2r = copy_from_encrypted(method, &mut sr, &mut rw);
+        let r2l = copy_to_encrypted(method, &mut rr, &mut sw);
+        let _ = tokio::try_join!(l2r, r2l);
+    }
+}
