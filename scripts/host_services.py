@@ -31,7 +31,7 @@ class EchoUdpHandler(socketserver.BaseRequestHandler):
         sock.sendto(data, self.client_address)
 
 
-def build_dns_response(query: bytes, answer_ip: str) -> bytes:
+def build_dns_response(query: bytes, answer_ip: str, answer_ipv6: str) -> bytes:
     if len(query) < 12:
         raise ValueError("dns packet too short")
     query_id = query[:2]
@@ -50,30 +50,42 @@ def build_dns_response(query: bytes, answer_ip: str) -> bytes:
     if offset + 4 > len(query):
         raise ValueError("dns question truncated")
     question = query[12:offset + 4]
-    answer = (
-        b"\xc0\x0c"
-        + b"\x00\x01"
-        + b"\x00\x01"
-        + struct.pack("!I", 60)
-        + b"\x00\x04"
-        + socket.inet_aton(answer_ip)
-    )
+    qtype = struct.unpack("!H", query[offset:offset + 2])[0]
+    if qtype == 28:
+        answer = (
+            b"\xc0\x0c"
+            + b"\x00\x1c"
+            + b"\x00\x01"
+            + struct.pack("!I", 60)
+            + b"\x00\x10"
+            + socket.inet_pton(socket.AF_INET6, answer_ipv6)
+        )
+    else:
+        answer = (
+            b"\xc0\x0c"
+            + b"\x00\x01"
+            + b"\x00\x01"
+            + struct.pack("!I", 60)
+            + b"\x00\x04"
+            + socket.inet_aton(answer_ip)
+        )
     return query_id + flags + qdcount + ancount + nscount + arcount + question + answer
 
 
 class DnsUdpHandler(socketserver.BaseRequestHandler):
     answer_ip = "127.0.0.1"
+    answer_ipv6 = "::1"
 
     def handle(self):
         data, sock = self.request
         try:
-            response = build_dns_response(data, self.answer_ip)
+            response = build_dns_response(data, self.answer_ip, self.answer_ipv6)
             sock.sendto(response, self.client_address)
         except Exception:
             return
 
 
-def serve_http(port: int, root: str):
+def serve_http(port: int, root: str, bind_host: str):
     root_path = Path(root).resolve()
     ensure_download_fixtures(root_path)
 
@@ -81,7 +93,13 @@ def serve_http(port: int, root: str):
         def __init__(self, *args, **kwargs):
             super().__init__(*args, directory=str(root_path), **kwargs)
 
-    with ThreadingHTTPServer(("127.0.0.1", port), Handler) as server:
+    server_cls = ThreadingHTTPServer
+    if ":" in bind_host:
+        class ThreadingHTTPServerV6(ThreadingHTTPServer):
+            address_family = socket.AF_INET6
+        server_cls = ThreadingHTTPServerV6
+
+    with server_cls((bind_host, port), Handler) as server:
         server.serve_forever()
 
 
@@ -120,8 +138,12 @@ def serve_udp_echo(port: int):
         server.serve_forever()
 
 
-def serve_dns(port: int, answer_ip: str):
-    handler = type("ConfiguredDnsUdpHandler", (DnsUdpHandler,), {"answer_ip": answer_ip})
+def serve_dns(port: int, answer_ip: str, answer_ipv6: str):
+    handler = type(
+        "ConfiguredDnsUdpHandler",
+        (DnsUdpHandler,),
+        {"answer_ip": answer_ip, "answer_ipv6": answer_ipv6},
+    )
     with ReusableUDPServer(("127.0.0.1", port), handler) as server:
         server.serve_forever()
 
@@ -133,6 +155,7 @@ def main():
     http = sub.add_parser("http")
     http.add_argument("--port", type=int, required=True)
     http.add_argument("--root", required=True)
+    http.add_argument("--bind-host", default="127.0.0.1")
 
     tcp_echo = sub.add_parser("tcp-echo")
     tcp_echo.add_argument("--port", type=int, required=True)
@@ -143,16 +166,17 @@ def main():
     dns = sub.add_parser("dns")
     dns.add_argument("--port", type=int, required=True)
     dns.add_argument("--answer-ip", default=os.environ.get("HOST_SERVICE_DNS_IP", "127.0.0.1"))
+    dns.add_argument("--answer-ipv6", default=os.environ.get("HOST_SERVICE_DNS_IPV6", "::1"))
 
     args = parser.parse_args()
     if args.command == "http":
-        serve_http(args.port, args.root)
+        serve_http(args.port, args.root, args.bind_host)
     elif args.command == "tcp-echo":
         serve_tcp_echo(args.port)
     elif args.command == "udp-echo":
         serve_udp_echo(args.port)
     else:
-        serve_dns(args.port, args.answer_ip)
+        serve_dns(args.port, args.answer_ip, args.answer_ipv6)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 id: realnode_web_page_trojan
 version: 4
-description: Open the dedicated public speedtest page through the sanitized Trojan airport node baseline, using system DNS first on host with public resolvers as fallback.
+description: Open Google through the sanitized Trojan airport node baseline, using system DNS first on host with public resolvers as fallback.
 execution:
   mode: both
   platform_targets: [linux-docker, macos-host]
@@ -16,10 +16,10 @@ parameter_set:
   max_inflight_sessions: 32
 workload:
   kind: web_page
-  url: https://speedtest.originspark.cloud/
+  url: https://www.google.com/
 public_target_profile:
   kind: public_https_page
-  url: https://speedtest.originspark.cloud/
+  url: https://www.google.com/
 topology:
   ingress: socks
   debug_listener:

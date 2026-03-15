@@ -1,0 +1,81 @@
+id: realnode_fakeip_download_ss_aaaa
+version: 1
+description: Download from the Originspark speedtest service through the SS node with fake-ip AAAA enabled, validating IPv6 fake-ip restore under sustained HTTPS transfer.
+execution:
+  mode: host
+  platform_targets: [macos-host]
+egress_mode: real_node
+node_fixture: SS-台湾 01
+route_policy: force_proxy
+env_scope: local_private_only
+parameter_set:
+  name: realnode-fakeip-download-ss-aaaa
+  dial_timeout_ms: 10000
+  idle_timeout_ms: 30000
+  dns_cache_ttl_seconds: 30
+  max_inflight_sessions: 16
+workload:
+  kind: file_download_medium
+  url: https://speedtest.originspark.cloud/downloads/10mb.bin
+  download_bytes: 10485760
+  query_type: AAAA
+public_target_profile:
+  kind: public_file_download
+  url: https://speedtest.originspark.cloud/downloads/10mb.bin
+topology:
+  ingress: socks
+  debug_listener:
+    enabled: true
+    protocol: socks5
+    listen: 0.0.0.0:1080
+  upstream:
+    mode: direct
+traffic_model:
+  protocol: tcp
+  concurrency: 1
+  requests_per_second: 1
+  payload_bytes: 10485760
+network_profile:
+  latency_ms: 15
+  jitter_ms: 3
+  packet_loss_percent: 0.0
+  bandwidth_mbps: 50
+rule_profile:
+  mode: force-proxy
+  rules:
+    - action: proxy
+      match: match-all
+dns_profile:
+  strategy: system_first
+  mode: forward
+  cache: true
+  upstream: https://1.1.1.1/dns-query
+  prefer_system_resolvers: true
+  ipv6: true
+  fake_ip:
+    enabled: true
+    range: 198.18.0.0/15
+    range_v6: fd00:198:18::/48
+  servers:
+    - tag: system
+      type: system
+      detour: direct
+    - tag: cloudflare-doh-ip
+      type: doh
+      address: https://1.1.1.1/dns-query
+      detour: direct
+      ipv6: false
+      skip_cert_verify: true
+observability_profile:
+  metrics_interval_seconds: 5
+  log_level: info
+  capture_packets: true
+  capture_interfaces: [eth0]
+assertions:
+  success_rate_min: 0.95
+  latency_p95_ms_max: 10000
+  throughput_mbps_min: 1
+  active_sessions_max: 16
+comparability:
+  mode: advisory
+  baselines: [rust-core, sing-box]

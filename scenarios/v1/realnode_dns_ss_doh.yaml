@@ -1,6 +1,6 @@
 id: realnode_dns_ss_doh
 version: 1
-description: Resolve DNS through the SS node using DoH to distinguish UDP path failures from general DNS failures.
+description: Resolve DNS through the SS node using DoH to distinguish UDP path failures from general DNS failures without relying on host DNS resolution.
 execution:
   mode: host
   platform_targets: [macos-host]

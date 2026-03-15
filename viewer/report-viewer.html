@@ -222,6 +222,38 @@
       word-break: break-word;
     }
 
+    .scenario-card {
+      padding: 0;
+      overflow: hidden;
+    }
+
+    .scenario-card > summary {
+      list-style: none;
+      cursor: pointer;
+      padding: 18px;
+      background: transparent;
+    }
+
+    .scenario-card > summary::-webkit-details-marker {
+      display: none;
+    }
+
+    .scenario-card[open] > summary {
+      border-bottom: 1px solid #eadfcd;
+      background: rgba(255, 250, 242, 0.78);
+    }
+
+    .scenario-summary-line {
+      margin-top: 10px;
+      color: var(--muted);
+      line-height: 1.7;
+      word-break: break-word;
+    }
+
+    .scenario-body {
+      padding: 18px;
+    }
+
     .scenario-top {
       display: flex;
       flex-wrap: wrap;
@@ -486,8 +518,34 @@
         realnode_download_trojan: 'Trojan 节点文件下载',
         realnode_dns_ss: 'SS 节点 DNS 查询',
         realnode_dns_ss_doh: 'SS 节点 DoH 查询',
+        realnode_dns_ss_dot: 'SS 节点 DoT 查询',
         realnode_dns_trojan: 'Trojan 节点 DNS 查询',
+        realnode_dns_trojan_doh: 'Trojan 节点 DoH 查询',
         realnode_dns_trojan_dot: 'Trojan 节点 DoT 查询',
+        realnode_fakeip_web_page_ss: 'SS 节点 Fake-IP 网页访问',
+        realnode_fakeip_web_page_trojan: 'Trojan 节点 Fake-IP 网页访问',
+        realnode_fakeip_download_ss: 'SS 节点 Fake-IP 下载',
+        realnode_fakeip_download_trojan: 'Trojan 节点 Fake-IP 下载',
+        realnode_fakeip_web_page_ss_aaaa: 'SS 节点 Fake-IP 网页访问(AAAA)',
+        realnode_fakeip_web_page_trojan_aaaa: 'Trojan 节点 Fake-IP 网页访问(AAAA)',
+        realnode_fakeip_download_ss_aaaa: 'SS 节点 Fake-IP 下载(AAAA)',
+        realnode_fakeip_download_trojan_aaaa: 'Trojan 节点 Fake-IP 下载(AAAA)',
+        realnode_tun_web_page_ss: 'SS 节点 TUN 网页访问',
+        realnode_tun_web_page_trojan: 'Trojan 节点 TUN 网页访问',
+        realnode_tun_download_ss: 'SS 节点 TUN 下载',
+        realnode_tun_download_trojan: 'Trojan 节点 TUN 下载',
+        realnode_tun_dns_ss_dot: 'SS 节点 TUN DNS(DoT)',
+        realnode_tun_dns_trojan_doh: 'Trojan 节点 TUN DNS(DoH)',
+        realnode_tun_dns_ss_dot_aaaa: 'SS 节点 TUN DNS(DoT AAAA)',
+        realnode_tun_dns_trojan_doh_aaaa: 'Trojan 节点 TUN DNS(DoH AAAA)',
+        tun_web_page_aaaa_local: '本地 TUN 网页(AAAA)',
+        tun_download_aaaa_local: '本地 TUN 下载(AAAA)',
+        tun_web_page_fakeip_aaaa_local: '本地 TUN 网页(Fake-IP AAAA)',
+        tun_download_fakeip_aaaa_local: '本地 TUN 下载(Fake-IP AAAA)',
+        realnode_route_direct_web_ss: 'SS 节点路由直连网页',
+        realnode_route_direct_web_trojan: 'Trojan 节点路由直连网页',
+        realnode_route_dns_split_ss: 'SS 节点路由分流 DNS',
+        realnode_route_dns_split_trojan: 'Trojan 节点路由分流 DNS',
       };
       return map[id] || id;
     }
@@ -509,8 +567,34 @@
         realnode_download_trojan: '通过真实 Trojan 节点下载专用测速站的 100MB 文件，适合判断持续下载能力和吞吐稳定性。',
         realnode_dns_ss: '通过真实 SS 节点转发 DNS 查询，用来判断真实节点 UDP DNS 路径是否可用。',
         realnode_dns_ss_doh: '通过真实 SS 节点转发 DoH 查询，用来区分 SS 节点是 UDP DNS 有问题，还是整体 DNS 都有问题。',
+        realnode_dns_ss_dot: '通过真实 SS 节点转发 DoT 查询，用来验证 TLS 版 DNS 在 SS 代理路径上是否稳定。',
         realnode_dns_trojan: '通过真实 Trojan 节点转发 DNS 查询，用来判断真实节点 UDP DNS 路径是否可用。',
+        realnode_dns_trojan_doh: '通过真实 Trojan 节点转发 DoH 查询，用来验证 HTTPS 版 DNS 在 Trojan 代理路径上是否稳定。',
         realnode_dns_trojan_dot: '通过真实 Trojan 节点转发 DoT 查询，用来验证 TLS 版 DNS 在代理路径上是否稳定。',
+        realnode_fakeip_web_page_ss: '通过真实 SS 节点在 Fake-IP 模式下访问网页，用来验证 DNS 改写后的域名恢复和实际页面访问行为。',
+        realnode_fakeip_web_page_trojan: '通过真实 Trojan 节点在 Fake-IP 模式下访问网页，用来验证 DNS 改写后的域名恢复和实际页面访问行为。',
+        realnode_fakeip_download_ss: '通过真实 SS 节点在 Fake-IP 模式下下载文件，用来验证 Fake-IP 不会破坏长连接下载链路。',
+        realnode_fakeip_download_trojan: '通过真实 Trojan 节点在 Fake-IP 模式下下载文件，用来验证 Fake-IP 不会破坏长连接下载链路。',
+        realnode_fakeip_web_page_ss_aaaa: '通过真实 SS 节点在 Fake-IP AAAA 模式下访问网页，用来验证 IPv6 ULA fake-ip 分配、域名恢复和 HTTPS 页面访问行为。',
+        realnode_fakeip_web_page_trojan_aaaa: '通过真实 Trojan 节点在 Fake-IP AAAA 模式下访问网页，用来验证 IPv6 ULA fake-ip 分配、域名恢复和 HTTPS 页面访问行为。',
+        realnode_fakeip_download_ss_aaaa: '通过真实 SS 节点在 Fake-IP AAAA 模式下下载文件，用来验证 IPv6 fake-ip 不会破坏长连接下载链路。',
+        realnode_fakeip_download_trojan_aaaa: '通过真实 Trojan 节点在 Fake-IP AAAA 模式下下载文件，用来验证 IPv6 fake-ip 不会破坏长连接下载链路。',
+        realnode_tun_web_page_ss: '通过真实 SS 节点走 packet-ingress bridge 访问网页，用来模拟 iOS Packet Tunnel handoff 下的 TUN 主链路表现。',
+        realnode_tun_web_page_trojan: '通过真实 Trojan 节点走 packet-ingress bridge 访问网页，用来模拟 iOS Packet Tunnel handoff 下的 TUN 主链路表现。',
+        realnode_tun_download_ss: '通过真实 SS 节点走 packet-ingress bridge 下载文件，用来验证 iOS-first TUN 主链路下的长连接稳定性和吞吐表现。',
+        realnode_tun_download_trojan: '通过真实 Trojan 节点走 packet-ingress bridge 下载文件，用来验证 iOS-first TUN 主链路下的长连接稳定性和吞吐表现。',
+        realnode_tun_dns_ss_dot: '通过真实 SS 节点走 packet-ingress bridge 发起 DoT 查询，用来验证 iOS-first TUN 路径下 DNS 也能进入内核执行链。',
+        realnode_tun_dns_trojan_doh: '通过真实 Trojan 节点走 packet-ingress bridge 发起 DoH 查询，用来验证 iOS-first TUN 路径下 DNS 也能进入内核执行链。',
+        realnode_tun_dns_ss_dot_aaaa: '通过真实 SS 节点走 packet-ingress bridge 发起 AAAA DoT 查询，用来验证 iOS-first TUN 路径下 IPv6 导向 DNS 也能进入内核执行链。',
+        realnode_tun_dns_trojan_doh_aaaa: '通过真实 Trojan 节点走 packet-ingress bridge 发起 AAAA DoH 查询，用来验证 iOS-first TUN 路径下 IPv6 导向 DNS 也能进入内核执行链。',
+        tun_web_page_aaaa_local: '通过本地 packet-ingress bridge 先走 AAAA 查询再走 IPv6 literal TCP 打开网页，用来验证 iOS-first TUN 下 IPv6 DNS 与 TCP 数据面收口。',
+        tun_download_aaaa_local: '通过本地 packet-ingress bridge 先走 AAAA 查询再走 IPv6 literal TCP 下载文件，用来验证 iOS-first TUN 下 IPv6 DNS 与长连接下载收口。',
+        tun_web_page_fakeip_aaaa_local: '通过本地 packet-ingress bridge 先分配 AAAA fake-ip，再用 fake IPv6 建链并恢复真实域名，用来验证 iOS-first TUN 下 fake-ip AAAA 的最小闭环。',
+        tun_download_fakeip_aaaa_local: '通过本地 packet-ingress bridge 先分配 AAAA fake-ip，再用 fake IPv6 下载文件，用来验证 iOS-first TUN 下 fake-ip AAAA 与长连接下载的闭环。',
+        realnode_route_direct_web_ss: '通过真实 SS 基线验证域名命中直连规则时，是否会按策略绕过默认代理路径。',
+        realnode_route_direct_web_trojan: '通过真实 Trojan 基线验证域名命中直连规则时，是否会按策略绕过默认代理路径。',
+        realnode_route_dns_split_ss: '通过真实 SS 基线验证 DNS 请求命中独立路由规则时，是否会按预期走单独的 DNS 路径。',
+        realnode_route_dns_split_trojan: '通过真实 Trojan 基线验证 DNS 请求命中独立路由规则时，是否会按预期走单独的 DNS 路径。',
       };
       return map[entry.scenario_id] || entry.description || '这是一个固定参数的回归测试场景。';
     }
@@ -693,9 +777,11 @@
         const labUdp = findScenario(suite, 'lab_ss_udp_echo');
         const realWeb = findScenario(suite, 'realnode_web_page_ss');
         const realDownload = findScenario(suite, 'realnode_download_ss');
-        const realDns = findScenario(suite, 'realnode_dns_ss');
-        const realDnsPassed = isScenarioPassed(realDns);
-        const realDnsPending = isNodeVerificationPending(realDns);
+        const realDnsUdp = findScenario(suite, 'realnode_dns_ss');
+        const realDnsDoh = findScenario(suite, 'realnode_dns_ss_doh');
+        const realDnsDot = findScenario(suite, 'realnode_dns_ss_dot');
+        const realDnsPassed = isScenarioPassed(realDnsDoh) || isScenarioPassed(realDnsDot);
+        const realDnsPending = isNodeVerificationPending(realDnsUdp);
         return {
           title: 'SS',
           badgeTone: realDnsPassed ? 'good' : 'warn',
@@ -705,12 +791,13 @@
             `实验室 UDP：${isScenarioPassed(labUdp) ? '已通过' : '未通过'}`,
             `真实网页：${isScenarioPassed(realWeb) ? '已通过' : '未通过'}`,
             `真实下载：${isScenarioPassed(realDownload) ? '已通过' : '未通过'}`,
-            `真实 DNS：${realDnsPassed ? '已通过' : (realDnsPending ? '待节点验证' : '未通过')}`,
+            `真实 DoH/DoT：${realDnsPassed ? '已通过' : '未通过'}`,
+            `真实 UDP DNS：${isScenarioPassed(realDnsUdp) ? '已通过' : (realDnsPending ? '待节点验证' : '未通过')}`,
           ],
           summary: realDnsPassed
-            ? '当前可以认为 SS 的实验室 UDP 和真实 DNS 都已拿到可用结果。'
+            ? '当前可以认为 SS 的正式 DNS 能力已经通过 DoH/DoT 场景拿到可用结果。'
             : (realDnsPending
-              ? '当前可以确认 SS 的实验室 UDP 已通过，但真实节点 DNS 还不能认定为稳定通过，更像是节点 UDP 路径仍待验证。'
+              ? '当前可以确认 SS 的正式 DNS 路径以 DoH/DoT 为主，UDP DNS 共享失败更像是节点 UDP 路径仍待验证。'
               : '当前 SS 仍有真实节点路径未打通，需要继续区分节点问题和内核问题。'),
         };
       }
@@ -719,22 +806,28 @@
       const labUdp = findScenario(suite, 'lab_trojan_udp_echo');
       const realWeb = findScenario(suite, 'realnode_web_page_trojan');
       const realDownload = findScenario(suite, 'realnode_download_trojan');
-      const realDns = findScenario(suite, 'realnode_dns_trojan');
-      const realDnsPassed = isScenarioPassed(realDns);
+      const realDnsUdp = findScenario(suite, 'realnode_dns_trojan');
+      const realDnsDoh = findScenario(suite, 'realnode_dns_trojan_doh');
+      const realDnsDot = findScenario(suite, 'realnode_dns_trojan_dot');
+      const realDnsPassed = isScenarioPassed(realDnsDoh) || isScenarioPassed(realDnsDot);
+      const realDnsPending = isNodeVerificationPending(realDnsUdp);
       return {
         title: 'Trojan',
         badgeTone: realDnsPassed ? 'good' : 'warn',
-        badgeText: realDnsPassed ? '真实 DNS 已通过' : '真实 DNS 未完成',
+        badgeText: realDnsPassed ? '真实 DNS 已通过' : (realDnsPending ? '真实 DNS 待节点验证' : '真实 DNS 未完成'),
         lines: [
           `实验室 TCP：${isScenarioPassed(labTcp) ? '已通过' : '未通过'}`,
           `实验室 UDP：${isScenarioPassed(labUdp) ? '已通过' : '未通过'}`,
           `真实网页：${isScenarioPassed(realWeb) ? '已通过' : '未通过'}`,
           `真实下载：${isScenarioPassed(realDownload) ? '已通过' : '未通过'}`,
-          `真实 DNS：${realDnsPassed ? '已通过' : '未完成'}`,
+          `真实 DoH/DoT：${realDnsPassed ? '已通过' : '未完成'}`,
+          `真实 UDP DNS：${isScenarioPassed(realDnsUdp) ? '已通过' : (realDnsPending ? '待节点验证' : '未通过')}`,
         ],
         summary: realDnsPassed
-          ? '当前 Trojan 的真实 DNS 已通过，说明这一条 UDP DNS 主路径已经拿到稳定结果。'
-          : '当前 Trojan 还需要继续补实验室或真实 DNS 结果，暂时不能算完整收口。',
+          ? '当前 Trojan 的正式 DNS 能力已经通过 DoH/DoT 场景拿到稳定结果。'
+          : (realDnsPending
+            ? '当前 Trojan 的 UDP DNS 更像是节点路径待验证，正式 DNS 能力优先看 DoH/DoT 场景。'
+            : '当前 Trojan 还需要继续补真实 DNS 结果，暂时不能算完整收口。'),
       };
     }
 
@@ -844,6 +937,7 @@
         ['DNS 上游类型', metadata.dns_server_type || '未提供'],
         ['DNS 路径', metadata.dns_detour === 'proxy' ? '代理 DNS' : metadata.dns_detour === 'direct' ? '直连 DNS' : (metadata.dns_detour || '未提供')],
         ['IP 策略', metadata.dns_ip_strategy || '未提供'],
+        ['DNS 查询类型', metadata.dns_query_type || '未提供'],
         ['是否触发 fallback', metadata.dns_fallback_used === true ? '是' : metadata.dns_fallback_used === false ? '否' : '未提供'],
         ['节点标识', fixture],
         ['路由策略', routePolicy],
@@ -928,6 +1022,7 @@
         if (metadata.dns_strategy) dnsPieces.push(`DNS 策略是 ${metadata.dns_strategy}`);
         if (metadata.dns_detour) dnsPieces.push(metadata.dns_detour === 'proxy' ? 'DNS 走代理路径' : 'DNS 走直连路径');
         if (metadata.dns_ip_strategy) dnsPieces.push(`IP 策略为 ${metadata.dns_ip_strategy}`);
+        if (metadata.dns_query_type) dnsPieces.push(`查询类型为 ${metadata.dns_query_type}`);
         if (metadata.dns_fallback_used === true) dnsPieces.push('本次触发了 fallback DNS');
         analysis += `<p>${escapeHtml(dnsPieces.join('，'))}。</p>`;
       }
@@ -986,6 +1081,18 @@
       `;
     }
 
+    function collapsedScenarioSummary(entry) {
+      const targets = orderedTargets(entry.report.comparison.targets || {});
+      const supported = targets.filter(([, summary]) => summary.support_state === 'supported');
+      const completed = supported.filter(([, summary]) => summary.status === 'completed').length;
+      const blocked = supported.length - completed;
+      const targetSummary = supported.length
+        ? `正式对照 ${supported.length} 个目标，${completed} 个通过，${blocked} 个阻塞。`
+        : '当前没有已支持目标。';
+      const publicTarget = entry.report?.metadata?.public_target || '未提供目标';
+      return `${targetSummary} 目标：${publicTarget}`;
+    }
+
     function renderScenarioCards(suite) {
       const reports = filterReports(suite);
       if (!reports.length) {
@@ -997,67 +1104,72 @@
         const result = entry.report;
         const comparisonMode = result.metadata?.comparability_mode === 'strict' ? '严格可比' : '非严格可比';
         return `
-          <article class="scenario-card">
-            <div class="scenario-top">
-              <span class="badge ${entry.category === 'real-node' ? 'warn' : 'good'}">${escapeHtml(categoryLabel(entry.category))}</span>
-              <span class="badge good">${escapeHtml(familyLabel(entry.protocol_family))}</span>
-              <span class="badge good">${escapeHtml(layerLabel(entry.layer))}</span>
-              <span class="badge warn">${escapeHtml(comparisonMode)}</span>
-            </div>
-            <h3>${escapeHtml(scenarioName(entry.scenario_id))}</h3>
-            <p class="scenario-desc">${escapeHtml(scenarioHint(entry))}</p>
+          <details class="scenario-card">
+            <summary>
+              <div class="scenario-top">
+                <span class="badge ${entry.category === 'real-node' ? 'warn' : 'good'}">${escapeHtml(categoryLabel(entry.category))}</span>
+                <span class="badge good">${escapeHtml(familyLabel(entry.protocol_family))}</span>
+                <span class="badge good">${escapeHtml(layerLabel(entry.layer))}</span>
+                <span class="badge warn">${escapeHtml(comparisonMode)}</span>
+              </div>
+              <h3>${escapeHtml(scenarioName(entry.scenario_id))}</h3>
+              <p class="scenario-desc">${escapeHtml(scenarioHint(entry))}</p>
+              <div class="scenario-summary-line">${escapeHtml(collapsedScenarioSummary(entry))}</div>
+            </summary>
 
-            <div class="table-wrap">
-              <table>
-                <thead>
-                  <tr>
-                    <th style="width: 28%;">测试项</th>
-                    <th>测试参数</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  ${scenarioParameterRows(entry).map(([key, value]) => `
+            <div class="scenario-body">
+              <div class="table-wrap">
+                <table>
+                  <thead>
                     <tr>
-                      <td>${escapeHtml(key)}</td>
-                      <td>${escapeHtml(value)}</td>
+                      <th style="width: 28%;">测试项</th>
+                      <th>测试参数</th>
                     </tr>
-                  `).join('')}
-                </tbody>
-              </table>
+                  </thead>
+                  <tbody>
+                    ${scenarioParameterRows(entry).map(([key, value]) => `
+                      <tr>
+                        <td>${escapeHtml(key)}</td>
+                        <td>${escapeHtml(value)}</td>
+                      </tr>
+                    `).join('')}
+                  </tbody>
+                </table>
+              </div>
+
+              <div style="height: 12px;"></div>
+
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th style="width: 14%;">测试目标</th>
+                      <th style="width: 10%;">路径</th>
+                      <th style="width: 12%;">结果</th>
+                      <th style="width: 14%;">支持状态</th>
+                      <th style="width: 10%;">成功率</th>
+                      <th style="width: 12%;">P95 延迟</th>
+                      <th style="width: 12%;">吞吐</th>
+                      <th style="width: 12%;">内存</th>
+                      <th style="width: 7%;">会话</th>
+                      <th style="width: 7%;">错误率</th>
+                      <th style="width: 10%;">3次成功率</th>
+                      <th style="width: 15%;">结果摘要 / 最差失败</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    ${scenarioResultRows(entry)}
+                  </tbody>
+                </table>
+              </div>
+
+              <div class="analysis">
+                ${scenarioAnalysis(entry)}
+              </div>
+
+              ${scenarioErrorDetails(entry)}
             </div>
-
-            <div style="height: 12px;"></div>
-
-            <div class="table-wrap">
-              <table>
-                <thead>
-                  <tr>
-                    <th style="width: 14%;">测试目标</th>
-                    <th style="width: 10%;">路径</th>
-                    <th style="width: 12%;">结果</th>
-                    <th style="width: 14%;">支持状态</th>
-                    <th style="width: 10%;">成功率</th>
-                    <th style="width: 12%;">P95 延迟</th>
-                    <th style="width: 12%;">吞吐</th>
-                    <th style="width: 12%;">内存</th>
-                    <th style="width: 7%;">会话</th>
-                    <th style="width: 7%;">错误率</th>
-                    <th style="width: 10%;">3次成功率</th>
-                    <th style="width: 15%;">结果摘要 / 最差失败</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  ${scenarioResultRows(entry)}
-                </tbody>
-              </table>
-            </div>
-
-            <div class="analysis">
-              ${scenarioAnalysis(entry)}
-            </div>
-
-            ${scenarioErrorDetails(entry)}
-          </article>
+          </details>
         `;
       }).join('');
     }

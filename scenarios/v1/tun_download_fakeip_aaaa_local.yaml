@@ -1,0 +1,75 @@
+id: tun_download_fakeip_aaaa_local
+version: 1
+description: Download a local fixture through packet-ingress TUN with fake-ip AAAA enabled, validating fake IPv6 allocation, domain restoration, and sustained TCP reads in the same local iOS-first path.
+execution:
+  mode: host
+  platform_targets: [macos-host]
+egress_mode: direct
+route_policy: force_direct
+env_scope: local_private_only
+parameter_set:
+  name: tun-download-fakeip-aaaa-local
+  dial_timeout_ms: 5000
+  idle_timeout_ms: 15000
+  dns_cache_ttl_seconds: 30
+  max_inflight_sessions: 8
+workload:
+  kind: file_download_medium
+  url: http://localhost:18081/downloads/medium.bin
+  download_bytes: 195
+  query_type: AAAA
+topology:
+  ingress: tun
+  debug_listener:
+    enabled: true
+    protocol: socks5
+    listen: 0.0.0.0:1080
+  upstream:
+    mode: direct
+traffic_model:
+  protocol: tcp
+  concurrency: 2
+  requests_per_second: 2
+  payload_bytes: 256
+  duration_seconds: 10
+network_profile:
+  latency_ms: 5
+  jitter_ms: 1
+  packet_loss_percent: 0.0
+  bandwidth_mbps: 50
+rule_profile:
+  mode: force-direct
+  rules:
+    - action: direct
+      match: protocol=tcp
+    - action: direct
+      match: protocol=dns
+dns_profile:
+  mode: forward
+  strategy: fixed_first
+  cache: false
+  upstream: target-dns:53
+  ipv6: true
+  fake_ip:
+    enabled: true
+    range: 198.18.0.0/15
+    range_v6: fd00:198:18::/48
+  servers:
+    - tag: local-dns
+      type: udp
+      address: target-dns:53
+      detour: direct
+      ipv6: true
+observability_profile:
+  metrics_interval_seconds: 5
+  log_level: info
+  capture_packets: false
+  capture_interfaces: []
+assertions:
+  success_rate_min: 0.95
+  latency_p95_ms_max: 3000
+  throughput_mbps_min: 1
+  active_sessions_max: 8
+comparability:
+  mode: advisory
+  baselines: [rust-core]

@@ -1,5 +1,5 @@
 use std::fs;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -21,7 +21,7 @@ use core_observability::{MetricsBundle, init_logging};
 use core_pipeline::PipelineStage;
 use core_session::TerminationReason;
 use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
-use hickory_proto::rr::rdata::A;
+use hickory_proto::rr::rdata::{A, AAAA};
 use hickory_proto::rr::{RData, Record};
 use hickory_proto::rr::RecordType;
 use hickory_resolver::Resolver;
@@ -29,11 +29,11 @@ use hickory_resolver::config::{LookupIpStrategy, ResolverConfig, ResolverOpts};
 use hickory_resolver::name_server::TokioConnectionProvider;
 use hickory_resolver::system_conf::read_system_conf;
 use reqwest::Url;
-use reqwest::header::{ACCEPT, CONTENT_TYPE};
 use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
+use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::time::timeout;
@@ -60,6 +60,7 @@ async fn main() -> Result<()> {
     ));
     let mut socks_server = tokio::spawn(run_socks_listener(Arc::clone(&state)));
     let mut dns_server = tokio::spawn(run_dns_server(Arc::clone(&state)));
+    let mut packet_server = tokio::spawn(run_packet_listener(Arc::clone(&state)));
 
     tokio::select! {
         signal = tokio::signal::ctrl_c() => {
@@ -78,11 +79,16 @@ async fn main() -> Result<()> {
             result??;
             info!("dns listener exited");
         }
+        result = &mut packet_server => {
+            result??;
+            info!("packet listener exited");
+        }
     }
 
     metrics_server.abort();
     socks_server.abort();
     dns_server.abort();
+    packet_server.abort();
     Ok(())
 }
 
@@ -115,11 +121,20 @@ struct SelectedDnsServer {
     tag: String,
     kind: String,
     address: Option<String>,
+    connect_address: Option<String>,
     detour: String,
     ipv6: bool,
     skip_cert_verify: bool,
     sni: Option<String>,
     fallback: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct PacketConnectRequest {
+    protocol: String,
+    host: String,
+    port: u16,
+    family: Option<String>,
 }
 
 #[derive(Debug)]
@@ -209,6 +224,25 @@ async fn run_socks_listener(engine: Arc<EngineState>) -> Result<()> {
     }
 }
 
+async fn run_packet_listener(engine: Arc<EngineState>) -> Result<()> {
+    let listener = TcpListener::bind(&engine.config.listeners.packet_addr).await?;
+    info!(listen_addr = %engine.config.listeners.packet_addr, "packet listener started");
+
+    loop {
+        let (stream, peer) = listener.accept().await?;
+        let engine = Arc::clone(&engine);
+        tokio::spawn(async move {
+            if let Err(err) = handle_packet_connection(stream, peer, engine).await {
+                if is_benign_upstream_close(&err) {
+                    warn!(error = %err, "packet upstream closed connection without TLS close_notify");
+                } else {
+                    error!(error = %err, "packet connection failed");
+                }
+            }
+        });
+    }
+}
+
 fn is_benign_upstream_close(err: &anyhow::Error) -> bool {
     let message = err.to_string();
     message.contains("peer closed connection without sending TLS close_notify")
@@ -263,6 +297,163 @@ async fn handle_socks_connection(
             engine.close_session(session.session_id, TerminationReason::InternalError);
             bail!("unsupported socks command {}", header[1]);
         }
+    }
+}
+
+async fn handle_packet_connection(
+    mut stream: TcpStream,
+    _peer: SocketAddr,
+    engine: Arc<EngineState>,
+) -> Result<()> {
+    let request = read_packet_connect_request(&mut stream).await?;
+    let family = request.family.as_deref().unwrap_or("ipv4");
+    if let Err(err) = validate_packet_request_family(&request.protocol, family, &request.host) {
+        stream.write_all(b"ERR unsupported_family\n").await?;
+        return Err(err);
+    }
+    if request.protocol.eq_ignore_ascii_case("dns") {
+        let packet_len = stream.read_u16().await? as usize;
+        let mut packet = vec![0u8; packet_len];
+        stream.read_exact(&mut packet).await?;
+        let response = match process_dns_packet(
+            &engine,
+            IngressKind::Tun,
+            "packet-dns".to_string(),
+            packet,
+        )
+        .await
+        {
+            Ok(response) => response,
+            Err(err) => {
+                warn!(error = %err, "packet ingress dns request failed");
+                return Err(err);
+            }
+        };
+        stream.write_u16(response.len().try_into().context("dns response too large")?)
+            .await?;
+        stream.write_all(&response).await?;
+        stream.flush().await?;
+        return Ok(());
+    }
+    if !request.protocol.eq_ignore_ascii_case("tcp") {
+        stream.write_all(b"ERR unsupported_protocol\n").await?;
+        bail!("unsupported packet protocol {}", request.protocol);
+    }
+
+    let destination = engine.restore_fake_ip_destination(&Destination {
+        host: request.host,
+        port: request.port,
+    });
+    let route = engine.resolve_route(&destination, "tcp");
+    let session = engine.begin_session(
+        IngressKind::Tun,
+        "tcp",
+        format_target_for_session(&destination.host, destination.port),
+        &route.route_decision,
+        &route.upstream_mode,
+    );
+    record_tcp_connect_start(
+        &engine,
+        &session.protocol,
+        &session.route_decision,
+        &session.upstream_mode,
+    );
+
+    if route.route_decision == "reject" {
+        stream.write_all(b"ERR rejected\n").await?;
+        engine.metrics.record_pipeline(
+            PipelineStage::RouteMatch,
+            "tcp",
+            &session.route_decision,
+            &session.upstream_mode,
+            0,
+            0.1,
+            Some("rejected"),
+        );
+        engine.close_session(session.session_id, TerminationReason::InternalError);
+        bail!("route rejected packet destination {}", destination.host);
+    }
+
+    let connect_started = std::time::Instant::now();
+    let mut outbound = match connect_via_upstream(&route.upstream, &destination).await {
+        Ok(stream) => stream,
+        Err(err) => {
+            stream.write_all(b"ERR upstream_connect_failed\n").await?;
+            engine.metrics.record_pipeline(
+                PipelineStage::UpstreamSelect,
+                "tcp",
+                &session.route_decision,
+                &session.upstream_mode,
+                0,
+                connect_started.elapsed().as_secs_f64() * 1000.0,
+                Some("upstream_connect_failed"),
+            );
+            engine.close_session(session.session_id, TerminationReason::UpstreamConnectFailed);
+            return Err(err);
+        }
+    };
+
+    stream.write_all(b"OK\n").await?;
+    mark_connected(&engine, session.session_id);
+    engine.metrics.record_pipeline(
+        PipelineStage::UpstreamSelect,
+        "tcp",
+        &session.route_decision,
+        &session.upstream_mode,
+        0,
+        connect_started.elapsed().as_secs_f64() * 1000.0,
+        None,
+    );
+    engine.metrics.record_pipeline(
+        PipelineStage::Forward,
+        "tcp",
+        &session.route_decision,
+        &session.upstream_mode,
+        0,
+        0.1,
+        None,
+    );
+    relay_tcp_streams(
+        &engine,
+        session.session_id,
+        &session.route_decision,
+        &session.upstream_mode,
+        &mut stream,
+        &mut outbound,
+        "tcp",
+    )
+    .await
+}
+
+fn format_target_for_session(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+fn validate_packet_request_family(protocol: &str, family: &str, host: &str) -> Result<()> {
+    match family {
+        "ipv4" => {
+            if let Ok(IpAddr::V6(_)) = host.parse::<IpAddr>() {
+                bail!("ipv4 packet family does not accept ipv6 literal destination");
+            }
+            Ok(())
+        }
+        "ipv6" => {
+            if protocol.eq_ignore_ascii_case("dns") {
+                return Ok(());
+            }
+            match host.parse::<IpAddr>() {
+                Ok(IpAddr::V6(_)) => Ok(()),
+                Ok(IpAddr::V4(_)) => {
+                    bail!("ipv6 packet family does not accept ipv4 literal destination")
+                }
+                Err(_) => bail!("ipv6 packet family currently requires an ipv6 literal destination"),
+            }
+        }
+        other => bail!("unsupported packet address family {}", other),
     }
 }
 
@@ -509,6 +700,17 @@ async fn handle_dns_request(
     packet: Vec<u8>,
     engine: Arc<EngineState>,
 ) -> Result<()> {
+    let response = process_dns_packet(&engine, IngressKind::Dns, peer.to_string(), packet).await?;
+    socket.send_to(&response, peer).await?;
+    Ok(())
+}
+
+async fn process_dns_packet(
+    engine: &Arc<EngineState>,
+    ingress: IngressKind,
+    target: String,
+    packet: Vec<u8>,
+) -> Result<Vec<u8>> {
     let message = Message::from_vec(&packet)?;
     let query = message
         .queries()
@@ -522,9 +724,9 @@ async fn handle_dns_request(
         "dns",
     );
     let session = engine.begin_session(
-        IngressKind::Dns,
+        ingress,
         "dns",
-        peer.to_string(),
+        target,
         &route.route_decision,
         &route.upstream_mode,
     );
@@ -560,9 +762,7 @@ async fn handle_dns_request(
 
     if engine.config.dns.cache {
         if let Some(cached) = fetch_cached_dns_response(&engine.dns_cache, &cache_key) {
-            socket
-                .send_to(&rewrite_dns_id(&cached.response, message.id())?, peer)
-                .await?;
+            let response = rewrite_dns_id(&cached.response, message.id())?;
             engine.metrics.record_flow_bytes(
                 "dns",
                 "egress",
@@ -571,16 +771,15 @@ async fn handle_dns_request(
                 cached.response.len() as u64,
             );
             engine.close_session(session.session_id, TerminationReason::Normal);
-            return Ok(());
+            return Ok(response);
         }
     }
 
     let response = maybe_apply_fake_ip_response(
-        &engine,
+        engine,
         &packet,
-        &exchange_dns_packet(&engine, &packet).await?,
+        &exchange_dns_packet(engine, &packet).await?,
     )?;
-    socket.send_to(&response, peer).await?;
 
     if engine.config.dns.cache {
         let ttl = dns_ttl_seconds(&response).unwrap_or(engine.config.dns.ttl_seconds.unwrap_or(30));
@@ -611,7 +810,26 @@ async fn handle_dns_request(
         None,
     );
     engine.close_session(session.session_id, TerminationReason::Normal);
-    Ok(())
+    Ok(response)
+}
+
+async fn read_packet_connect_request(stream: &mut TcpStream) -> Result<PacketConnectRequest> {
+    let mut buffer = Vec::with_capacity(256);
+    loop {
+        let mut byte = [0u8; 1];
+        let size = stream.read(&mut byte).await?;
+        if size == 0 {
+            bail!("packet connect request closed before header");
+        }
+        if byte[0] == b'\n' {
+            break;
+        }
+        buffer.push(byte[0]);
+        if buffer.len() > 4096 {
+            bail!("packet connect request header too large");
+        }
+    }
+    serde_json::from_slice(&buffer).context("invalid packet connect request")
 }
 
 async fn exchange_dns_packet(engine: &EngineState, packet: &[u8]) -> Result<Vec<u8>> {
@@ -655,11 +873,24 @@ fn maybe_apply_fake_ip_response(
     }
     let request = Message::from_vec(request_packet).context("invalid dns request")?;
     let query = match request.queries().first() {
-        Some(query) if query.query_type() == RecordType::A => query.clone(),
+        Some(query)
+            if matches!(query.query_type(), RecordType::A | RecordType::AAAA) =>
+        {
+            query.clone()
+        }
         _ => return Ok(response_packet.to_vec()),
     };
     let domain = query.name().to_utf8();
-    let Some(fake_ip) = engine.lookup_or_allocate_fake_ip(&domain) else {
+    let fake_answer = match query.query_type() {
+        RecordType::A => engine
+            .lookup_or_allocate_fake_ip_v4(&domain)
+            .map(|ip| RData::A(A(ip))),
+        RecordType::AAAA => engine
+            .lookup_or_allocate_fake_ip_v6(&domain)
+            .map(|ip| RData::AAAA(AAAA(ip))),
+        _ => None,
+    };
+    let Some(fake_answer) = fake_answer else {
         return Ok(response_packet.to_vec());
     };
 
@@ -672,11 +903,11 @@ fn maybe_apply_fake_ip_response(
         .unwrap_or(engine.config.dns.ttl_seconds.unwrap_or(30))
         .min(u64::from(u32::MAX)) as u32;
     response.answers_mut().retain(|record| {
-        !(record.record_type() == RecordType::A && record.name() == &answer_name)
+        !(record.record_type() == query.query_type() && record.name() == &answer_name)
     });
     response
         .answers_mut()
-        .push(Record::from_rdata(answer_name, ttl, RData::A(A(fake_ip))));
+        .push(Record::from_rdata(answer_name, ttl, fake_answer));
     response.to_vec().map_err(Into::into)
 }
 
@@ -749,15 +980,17 @@ async fn exchange_dns_via_dot(
     packet: &[u8],
     server: &SelectedDnsServer,
 ) -> Result<Vec<u8>> {
-    let upstream = server
-        .address
-        .as_ref()
-        .context("dot dns server missing address")?;
-    let upstream_destination = parse_destination(upstream)?;
+    let upstream_destination = dot_connect_destination(server)?;
     let stream: Box<dyn core_engine::ProxyStream> = if server.detour == "proxy" {
         connect_via_upstream(&engine.config.upstream, &upstream_destination).await?
     } else {
-        Box::new(TcpStream::connect(upstream).await?)
+        Box::new(
+            TcpStream::connect(format!(
+                "{}:{}",
+                upstream_destination.host, upstream_destination.port
+            ))
+            .await?,
+        )
     };
     let connector = build_dns_tls_connector(server.skip_cert_verify)?;
     let server_name = ServerName::try_from(
@@ -787,6 +1020,27 @@ async fn exchange_dns_via_dot(
     Ok(response)
 }
 
+fn dot_connect_destination(server: &SelectedDnsServer) -> Result<Destination> {
+    let upstream = server
+        .connect_address
+        .as_ref()
+        .or(server.address.as_ref())
+        .context("dot dns server missing address")?;
+    if upstream.contains("://") {
+        let url = Url::parse(upstream).context("invalid dot connect_address")?;
+        return Ok(Destination {
+            host: url
+                .host_str()
+                .context("dot connect_address missing host")?
+                .to_string(),
+            port: url
+                .port_or_known_default()
+                .context("dot connect_address missing port")?,
+        });
+    }
+    parse_destination(upstream)
+}
+
 async fn exchange_dns_via_doh(
     engine: &EngineState,
     packet: &[u8],
@@ -797,41 +1051,22 @@ async fn exchange_dns_via_doh(
         .as_ref()
         .context("doh dns server missing address")?;
     let url = Url::parse(upstream).context("invalid doh url")?;
-    if server.detour == "proxy" {
-        return exchange_dns_via_doh_proxy(engine, packet, server, &url).await;
-    }
-    let client = reqwest::Client::builder()
-        .danger_accept_invalid_certs(server.skip_cert_verify)
-        .timeout(Duration::from_secs(15))
-        .build()?;
-    let response = client
-        .post(upstream)
-        .header(CONTENT_TYPE, "application/dns-message")
-        .header(ACCEPT, "application/dns-message")
-        .body(packet.to_vec())
-        .send()
-        .await?;
-    if !response.status().is_success() {
-        bail!("doh server returned {}", response.status());
-    }
-    Ok(response.bytes().await?.to_vec())
+    exchange_dns_via_doh_stream(engine, packet, server, &url).await
 }
 
-async fn exchange_dns_via_doh_proxy(
+async fn exchange_dns_via_doh_stream(
     engine: &EngineState,
     packet: &[u8],
     server: &SelectedDnsServer,
     url: &Url,
 ) -> Result<Vec<u8>> {
     let host = url.host_str().context("doh url missing host")?;
-    let port = url
-        .port_or_known_default()
-        .context("doh url missing port")?;
-    let destination = Destination {
-        host: host.to_string(),
-        port,
+    let destination = doh_connect_destination(server, url)?;
+    let stream: Box<dyn core_engine::ProxyStream> = if server.detour == "proxy" {
+        connect_via_upstream(&engine.config.upstream, &destination).await?
+    } else {
+        Box::new(TcpStream::connect(format!("{}:{}", destination.host, destination.port)).await?)
     };
-    let stream = connect_via_upstream(&engine.config.upstream, &destination).await?;
     let mut stream: Box<dyn core_engine::ProxyStream> = if url.scheme() == "https" {
         let connector = build_dns_tls_connector(server.skip_cert_verify)?;
         let server_name =
@@ -871,6 +1106,29 @@ async fn exchange_dns_via_doh_proxy(
     Ok(response.body)
 }
 
+fn doh_connect_destination(server: &SelectedDnsServer, url: &Url) -> Result<Destination> {
+    if let Some(connect_address) = &server.connect_address {
+        if connect_address.contains("://") {
+            let connect_url = Url::parse(connect_address).context("invalid doh connect_address")?;
+            let host = connect_url.host_str().context("doh connect_address missing host")?;
+            let port = connect_url
+                .port_or_known_default()
+                .context("doh connect_address missing port")?;
+            return Ok(Destination {
+                host: host.to_string(),
+                port,
+            });
+        }
+        return parse_destination(connect_address);
+    }
+    Ok(Destination {
+        host: url.host_str().context("doh url missing host")?.to_string(),
+        port: url
+            .port_or_known_default()
+            .context("doh url missing port")?,
+    })
+}
+
 async fn exchange_dns_via_system(
     _engine: &EngineState,
     packet: &[u8],
@@ -897,7 +1155,6 @@ async fn exchange_dns_via_system(
     let resolver = Resolver::builder_with_config(config, TokioConnectionProvider::default())
         .with_options(opts)
         .build();
-    let lookup = resolver.lookup(name.clone(), query_type).await?;
     let mut response = Message::new();
     response.set_id(message.id());
     response.set_message_type(MessageType::Response);
@@ -905,8 +1162,16 @@ async fn exchange_dns_via_system(
     response.set_recursion_desired(message.recursion_desired());
     response.set_recursion_available(true);
     response.add_query(Query::query(name, query_type));
-    for record in lookup.records() {
-        response.add_answer(record.clone());
+    match resolver.lookup(response.queries()[0].name().clone(), query_type).await {
+        Ok(lookup) => {
+            for record in lookup.records() {
+                response.add_answer(record.clone());
+            }
+        }
+        Err(err) if err.is_no_records_found() => {
+            response.set_response_code(ResponseCode::NoError);
+        }
+        Err(err) => return Err(err.into()),
     }
     Ok(response.to_vec()?)
 }
@@ -964,6 +1229,7 @@ fn select_legacy_dns_servers(config: &core_engine::DnsConfig) -> Result<Vec<Sele
             } else {
                 Some(upstream)
             },
+            connect_address: None,
             detour: detour.to_string(),
             ipv6: config.ipv6,
             skip_cert_verify: false,
@@ -1019,6 +1285,7 @@ fn select_schema_dns_servers(
             },
             kind,
             address: server.address.clone(),
+            connect_address: server.connect_address.clone(),
             detour,
             ipv6: server
                 .ipv6
@@ -1034,6 +1301,7 @@ fn select_schema_dns_servers(
             tag: "fallback".to_string(),
             kind: dns_server_kind_from_value(upstream),
             address: Some(upstream.clone()),
+            connect_address: None,
             detour: "direct".to_string(),
             ipv6: config.ipv6 || config.policy.prefer_ipv6,
             skip_cert_verify: false,
@@ -1046,6 +1314,7 @@ fn select_schema_dns_servers(
             tag: "fallback".to_string(),
             kind: dns_server_kind_from_value(upstream),
             address: Some(upstream.clone()),
+            connect_address: None,
             detour: "direct".to_string(),
             ipv6: config.ipv6 || config.policy.prefer_ipv6,
             skip_cert_verify: false,
@@ -1289,6 +1558,7 @@ mod tests {
         let config = CoreConfig {
             listeners: core_engine::ListenerConfig {
                 socks_addr: "127.0.0.1:0".to_string(),
+                packet_addr: "127.0.0.1:0".to_string(),
                 ..CoreConfig::default().listeners
             },
             upstream: core_engine::UpstreamConfig {
@@ -1338,6 +1608,195 @@ mod tests {
         assert_eq!(response, b"ping");
     }
 
+    #[tokio::test]
+    async fn packet_connect_forwards_tcp_payload_to_upstream() {
+        let upstream_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("upstream bind");
+        let upstream_addr = upstream_listener.local_addr().expect("upstream addr");
+        tokio::spawn(async move {
+            let (mut socket, _) = upstream_listener.accept().await.expect("accept");
+            let mut buffer = [0u8; 64];
+            let size = socket.read(&mut buffer).await.expect("read");
+            socket.write_all(&buffer[..size]).await.expect("write");
+        });
+
+        let metrics = Arc::new(MetricsBundle::new("rust-core", "packet-test").expect("metrics"));
+        let engine = Arc::new(EngineState::new(
+            CoreConfig {
+                upstream: core_engine::UpstreamConfig {
+                    mode: "direct".to_string(),
+                    address: Some(upstream_addr.to_string()),
+                    node: None,
+                },
+                ..CoreConfig::default()
+            },
+            metrics,
+        ));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("packet bind");
+        let packet_addr = listener.local_addr().expect("packet addr");
+        let engine_for_task = Arc::clone(&engine);
+        tokio::spawn(async move {
+            let (stream, peer) = listener.accept().await.expect("accept");
+            handle_packet_connection(stream, peer, engine_for_task)
+                .await
+                .expect("packet handler");
+        });
+
+        let mut client = TcpStream::connect(packet_addr).await.expect("connect");
+        client
+            .write_all(
+                format!(
+                    "{{\"protocol\":\"tcp\",\"host\":\"127.0.0.1\",\"port\":{}}}\n",
+                    upstream_addr.port()
+                )
+                .as_bytes(),
+            )
+            .await
+            .expect("packet request");
+        let mut ack = [0u8; 3];
+        client.read_exact(&mut ack).await.expect("ack");
+        assert_eq!(&ack, b"OK\n");
+        client.write_all(b"ping").await.expect("payload");
+        client.shutdown().await.expect("shutdown");
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).await.expect("read");
+        assert_eq!(response, b"ping");
+    }
+
+    #[tokio::test]
+    async fn packet_connect_accepts_ipv6_literal_destination() {
+        let Ok(upstream_listener) = TcpListener::bind("[::1]:0").await else {
+            return;
+        };
+        let upstream_addr = upstream_listener.local_addr().expect("upstream addr");
+        tokio::spawn(async move {
+            let (mut socket, _) = upstream_listener.accept().await.expect("accept");
+            let mut buffer = [0u8; 64];
+            let size = socket.read(&mut buffer).await.expect("read");
+            socket.write_all(&buffer[..size]).await.expect("write");
+        });
+
+        let metrics = Arc::new(MetricsBundle::new("rust-core", "packet-ipv6-test").expect("metrics"));
+        let engine = Arc::new(EngineState::new(CoreConfig::default(), metrics));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("packet bind");
+        let packet_addr = listener.local_addr().expect("packet addr");
+        let engine_for_task = Arc::clone(&engine);
+        tokio::spawn(async move {
+            let (stream, peer) = listener.accept().await.expect("accept");
+            handle_packet_connection(stream, peer, engine_for_task)
+                .await
+                .expect("packet handler");
+        });
+
+        let mut client = TcpStream::connect(packet_addr).await.expect("connect");
+        client
+            .write_all(
+                format!(
+                    "{{\"protocol\":\"tcp\",\"host\":\"{}\",\"port\":{},\"family\":\"ipv6\"}}\n",
+                    upstream_addr.ip(),
+                    upstream_addr.port()
+                )
+                .as_bytes(),
+            )
+            .await
+            .expect("packet request");
+        let mut ack = [0u8; 3];
+        client.read_exact(&mut ack).await.expect("ack");
+        assert_eq!(&ack, b"OK\n");
+        client.write_all(b"ping").await.expect("payload");
+        client.shutdown().await.expect("shutdown");
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).await.expect("read");
+        assert_eq!(response, b"ping");
+    }
+
+    #[tokio::test]
+    async fn packet_dns_uses_kernel_dns_chain() {
+        let upstream = UdpSocket::bind("127.0.0.1:0").await.expect("bind upstream dns");
+        let upstream_addr = upstream.local_addr().expect("upstream dns addr");
+        tokio::spawn(async move {
+            let mut buffer = [0u8; 4096];
+            let (size, peer) = upstream.recv_from(&mut buffer).await.expect("recv dns");
+            let request = Message::from_vec(&buffer[..size]).expect("parse dns request");
+            let query = request.queries().first().expect("dns query").clone();
+            let mut response = Message::new();
+            response.set_id(request.id());
+            response.set_message_type(MessageType::Response);
+            response.set_op_code(OpCode::Query);
+            response.add_query(query.clone());
+            response.add_answer(Record::from_rdata(
+                query.name().clone(),
+                60,
+                RData::A(A(Ipv4Addr::new(1, 1, 1, 1))),
+            ));
+            upstream
+                .send_to(&response.to_vec().expect("dns response"), peer)
+                .await
+                .expect("send dns");
+        });
+
+        let metrics = Arc::new(MetricsBundle::new("rust-core", "packet-dns-test").expect("metrics"));
+        let engine = Arc::new(EngineState::new(
+            CoreConfig {
+                dns: core_engine::DnsConfig {
+                    strategy: "fixed_first".to_string(),
+                    servers: vec![core_engine::DnsServerConfig {
+                        tag: "test".to_string(),
+                        kind: "udp".to_string(),
+                        address: Some(upstream_addr.to_string()),
+                        connect_address: None,
+                        detour: Some("direct".to_string()),
+                        ipv6: Some(false),
+                        skip_cert_verify: Some(false),
+                        sni: None,
+                    }],
+                    cache: false,
+                    ..CoreConfig::default().dns
+                },
+                ..CoreConfig::default()
+            },
+            metrics,
+        ));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("packet bind");
+        let packet_addr = listener.local_addr().expect("packet addr");
+        let engine_for_task = Arc::clone(&engine);
+        tokio::spawn(async move {
+            let (stream, peer) = listener.accept().await.expect("accept");
+            handle_packet_connection(stream, peer, engine_for_task)
+                .await
+                .expect("packet dns handler");
+        });
+
+        let mut request = Message::new();
+        request.set_id(9);
+        request.add_query(Query::query(
+            Name::from_ascii("example.com.").expect("name"),
+            RecordType::A,
+        ));
+        let request = request.to_vec().expect("request bytes");
+
+        let mut client = TcpStream::connect(packet_addr).await.expect("connect");
+        client
+            .write_all(b"{\"protocol\":\"dns\",\"host\":\"dns.packet\",\"port\":53,\"family\":\"ipv6\"}\n")
+            .await
+            .expect("packet request");
+        client
+            .write_u16(request.len().try_into().expect("len"))
+            .await
+            .expect("write len");
+        client.write_all(&request).await.expect("write dns");
+        let response_len = client.read_u16().await.expect("read len") as usize;
+        let mut response = vec![0u8; response_len];
+        client.read_exact(&mut response).await.expect("read response");
+        let response = Message::from_vec(&response).expect("parse dns response");
+        assert_eq!(response.id(), 9);
+        assert_eq!(response.answers().len(), 1);
+    }
+
     #[test]
     fn fake_ip_rewrites_a_answer_and_keeps_query_id() {
         let metrics = Arc::new(MetricsBundle::new("rust-core", "fake-ip-rewrite").expect("metrics"));
@@ -1347,6 +1806,7 @@ mod tests {
                     fake_ip: core_engine::DnsFakeIpConfig {
                         enabled: true,
                         range: Some("198.18.0.0/15".to_string()),
+                        range_v6: Some("fd00:198:18::/48".to_string()),
                     },
                     ..CoreConfig::default().dns
                 },
@@ -1386,5 +1846,93 @@ mod tests {
             other => panic!("unexpected answer data: {other:?}"),
         };
         assert!(fake_ip.octets()[0] == 198 && fake_ip.octets()[1] == 18);
+    }
+
+    #[test]
+    fn fake_ip_rewrites_aaaa_answer_and_keeps_query_id() {
+        let metrics = Arc::new(MetricsBundle::new("rust-core", "fake-ip-rewrite-v6").expect("metrics"));
+        let engine = Arc::new(EngineState::new(
+            CoreConfig {
+                dns: core_engine::DnsConfig {
+                    fake_ip: core_engine::DnsFakeIpConfig {
+                        enabled: true,
+                        range: Some("198.18.0.0/15".to_string()),
+                        range_v6: Some("fd00:198:18::/48".to_string()),
+                    },
+                    ..CoreConfig::default().dns
+                },
+                ..CoreConfig::default()
+            },
+            metrics,
+        ));
+
+        let name = Name::from_ascii("example.com.").expect("dns name");
+        let mut request = Message::new();
+        request.set_id(11);
+        request.add_query(Query::query(name.clone(), RecordType::AAAA));
+
+        let mut response = Message::new();
+        response.set_id(11);
+        response.set_message_type(MessageType::Response);
+        response.set_op_code(OpCode::Query);
+        response.add_query(Query::query(name.clone(), RecordType::AAAA));
+        response.add_answer(Record::from_rdata(
+            name,
+            60,
+            RData::AAAA(AAAA("2606:2800:220:1:248:1893:25c8:1946".parse().expect("ipv6"))),
+        ));
+
+        let rewritten = maybe_apply_fake_ip_response(
+            &engine,
+            &request.to_vec().expect("request bytes"),
+            &response.to_vec().expect("response bytes"),
+        )
+        .expect("rewrite response");
+        let rewritten = Message::from_vec(&rewritten).expect("parse rewritten response");
+
+        assert_eq!(rewritten.id(), 11);
+        assert_eq!(rewritten.answers().len(), 1);
+        let fake_ip = match rewritten.answers()[0].data() {
+            RData::AAAA(ip) => ip.0,
+            other => panic!("unexpected answer data: {other:?}"),
+        };
+        assert!(fake_ip.to_string().starts_with("fd00:198:18:"));
+    }
+
+    #[test]
+    fn doh_connect_destination_prefers_connect_address() {
+        let server = SelectedDnsServer {
+            tag: "test".to_string(),
+            kind: "doh".to_string(),
+            address: Some("https://dns.google/dns-query".to_string()),
+            connect_address: Some("8.8.8.8:443".to_string()),
+            detour: "direct".to_string(),
+            ipv6: false,
+            skip_cert_verify: false,
+            sni: Some("dns.google".to_string()),
+            fallback: false,
+        };
+        let url = Url::parse("https://dns.google/dns-query").expect("url");
+        let destination = doh_connect_destination(&server, &url).expect("connect destination");
+        assert_eq!(destination.host, "8.8.8.8");
+        assert_eq!(destination.port, 443);
+    }
+
+    #[test]
+    fn dot_connect_destination_prefers_connect_address() {
+        let server = SelectedDnsServer {
+            tag: "test".to_string(),
+            kind: "dot".to_string(),
+            address: Some("dns.google:853".to_string()),
+            connect_address: Some("1.1.1.1:853".to_string()),
+            detour: "direct".to_string(),
+            ipv6: false,
+            skip_cert_verify: false,
+            sni: Some("dns.google".to_string()),
+            fallback: false,
+        };
+        let destination = dot_connect_destination(&server).expect("connect destination");
+        assert_eq!(destination.host, "1.1.1.1");
+        assert_eq!(destination.port, 853);
     }
 }

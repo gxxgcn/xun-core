@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -175,6 +175,7 @@ pub struct ListenerConfig {
     pub socks_addr: String,
     pub metrics_addr: String,
     pub dns_addr: String,
+    pub packet_addr: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -240,6 +241,7 @@ pub struct DnsServerConfig {
     #[serde(rename = "type")]
     pub kind: String,
     pub address: Option<String>,
+    pub connect_address: Option<String>,
     pub detour: Option<String>,
     pub ipv6: Option<bool>,
     pub skip_cert_verify: Option<bool>,
@@ -278,6 +280,7 @@ pub struct DnsFakeIpConfig {
     #[serde(default)]
     pub enabled: bool,
     pub range: Option<String>,
+    pub range_v6: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -311,6 +314,7 @@ impl Default for CoreConfig {
                 socks_addr: "127.0.0.1:1090".to_string(),
                 metrics_addr: "127.0.0.1:9000".to_string(),
                 dns_addr: "127.0.0.1:1053".to_string(),
+                packet_addr: "127.0.0.1:1091".to_string(),
             },
             tun: TunConfig {
                 enabled: false,
@@ -340,6 +344,7 @@ impl Default for CoreConfig {
                 fake_ip: DnsFakeIpConfig {
                     enabled: false,
                     range: None,
+                    range_v6: None,
                 },
                 mode: "direct_udp".to_string(),
                 upstream: "1.1.1.1:53".to_string(),
@@ -398,11 +403,35 @@ pub struct EngineState {
 #[derive(Debug, Default)]
 struct FakeIpState {
     enabled: bool,
+    v4: FakeIpPoolV4,
+    v6: FakeIpPoolV6,
+}
+
+#[derive(Debug, Clone)]
+struct FakeIpLease<Ip> {
+    ip: Ip,
+    expires_at: Instant,
+    last_used_at: Instant,
+}
+
+#[derive(Debug, Default)]
+struct FakeIpPoolV4 {
     range_start: u32,
     range_size: u32,
     next_offset: u32,
-    forward: HashMap<String, Ipv4Addr>,
+    default_ttl: Duration,
+    forward: HashMap<String, FakeIpLease<Ipv4Addr>>,
     reverse: HashMap<Ipv4Addr, String>,
+}
+
+#[derive(Debug, Default)]
+struct FakeIpPoolV6 {
+    range_start: u128,
+    range_size: u32,
+    next_offset: u32,
+    default_ttl: Duration,
+    forward: HashMap<String, FakeIpLease<Ipv6Addr>>,
+    reverse: HashMap<Ipv6Addr, String>,
 }
 
 impl EngineState {
@@ -435,6 +464,7 @@ impl EngineState {
                 "socks": self.config.listeners.socks_addr,
                 "dns": self.config.listeners.dns_addr,
                 "metrics": self.config.listeners.metrics_addr,
+                "packet": self.config.listeners.packet_addr,
             }
         })
     }
@@ -501,19 +531,22 @@ impl EngineState {
     }
 
     pub fn restore_fake_ip_destination(&self, destination: &Destination) -> Destination {
-        let host = destination
-            .host
-            .parse::<Ipv4Addr>()
-            .ok()
-            .and_then(|ip| {
-                self.fake_ip_state
-                    .lock()
-                    .expect("fake ip state lock")
-                    .reverse
-                    .get(&ip)
-                    .cloned()
-            })
-            .unwrap_or_else(|| destination.host.clone());
+        let host = {
+            let mut state = self.fake_ip_state.lock().expect("fake ip state lock");
+            destination
+                .host
+                .parse::<Ipv4Addr>()
+                .ok()
+                .and_then(|ip| state.lookup_domain_by_ipv4(ip))
+                .or_else(|| {
+                    destination
+                        .host
+                        .parse::<Ipv6Addr>()
+                        .ok()
+                        .and_then(|ip| state.lookup_domain_by_ipv6(ip))
+                })
+                .unwrap_or_else(|| destination.host.clone())
+        };
         Destination {
             host,
             port: destination.port,
@@ -521,9 +554,43 @@ impl EngineState {
     }
 
     pub fn lookup_or_allocate_fake_ip(&self, domain: &str) -> Option<Ipv4Addr> {
+        self.lookup_or_allocate_fake_ip_v4_with_ttl(domain, self.config.dns.ttl_seconds)
+    }
+
+    pub fn lookup_or_allocate_fake_ip_with_ttl(
+        &self,
+        domain: &str,
+        ttl_seconds: Option<u64>,
+    ) -> Option<Ipv4Addr> {
+        self.lookup_or_allocate_fake_ip_v4_with_ttl(domain, ttl_seconds)
+    }
+
+    pub fn lookup_or_allocate_fake_ip_v4(&self, domain: &str) -> Option<Ipv4Addr> {
+        self.lookup_or_allocate_fake_ip_v4_with_ttl(domain, self.config.dns.ttl_seconds)
+    }
+
+    pub fn lookup_or_allocate_fake_ip_v4_with_ttl(
+        &self,
+        domain: &str,
+        ttl_seconds: Option<u64>,
+    ) -> Option<Ipv4Addr> {
         let normalized = normalize_fake_ip_domain(domain)?;
         let mut state = self.fake_ip_state.lock().expect("fake ip state lock");
-        state.lookup_or_allocate(&normalized)
+        state.lookup_or_allocate_v4(&normalized, ttl_seconds)
+    }
+
+    pub fn lookup_or_allocate_fake_ip_v6(&self, domain: &str) -> Option<Ipv6Addr> {
+        self.lookup_or_allocate_fake_ip_v6_with_ttl(domain, self.config.dns.ttl_seconds)
+    }
+
+    pub fn lookup_or_allocate_fake_ip_v6_with_ttl(
+        &self,
+        domain: &str,
+        ttl_seconds: Option<u64>,
+    ) -> Option<Ipv6Addr> {
+        let normalized = normalize_fake_ip_domain(domain)?;
+        let mut state = self.fake_ip_state.lock().expect("fake ip state lock");
+        state.lookup_or_allocate_v6(&normalized, ttl_seconds)
     }
 }
 
@@ -541,22 +608,73 @@ impl FakeIpState {
         } else {
             1u32.checked_shl(host_bits).unwrap_or(1)
         };
+        let (range_start_v6, prefix_len_v6) =
+            parse_ipv6_cidr(config.range_v6.as_deref().unwrap_or("fd00:198:18::/48"))
+                .unwrap_or((u128::from_be_bytes(Ipv6Addr::new(0xfd00, 0x198, 0x18, 0, 0, 0, 0, 0).octets()), 48));
+        let host_bits_v6 = 128u32.saturating_sub(u32::from(prefix_len_v6));
+        let alloc_bits_v6 = host_bits_v6.min(16);
+        let range_size_v6 = if alloc_bits_v6 == 0 {
+            1
+        } else {
+            1u32.checked_shl(alloc_bits_v6).unwrap_or(1)
+        };
         Self {
             enabled: true,
-            range_start,
-            range_size: range_size.max(2),
-            next_offset: 1,
-            forward: HashMap::new(),
-            reverse: HashMap::new(),
+            v4: FakeIpPoolV4 {
+                range_start,
+                range_size: range_size.max(2),
+                next_offset: 1,
+                default_ttl: Duration::from_secs(30),
+                forward: HashMap::new(),
+                reverse: HashMap::new(),
+            },
+            v6: FakeIpPoolV6 {
+                range_start: range_start_v6,
+                range_size: range_size_v6.max(2),
+                next_offset: 1,
+                default_ttl: Duration::from_secs(30),
+                forward: HashMap::new(),
+                reverse: HashMap::new(),
+            },
         }
     }
 
-    fn lookup_or_allocate(&mut self, domain: &str) -> Option<Ipv4Addr> {
+    fn lookup_or_allocate_v4(&mut self, domain: &str, ttl_seconds: Option<u64>) -> Option<Ipv4Addr> {
         if !self.enabled {
             return None;
         }
-        if let Some(ip) = self.forward.get(domain) {
-            return Some(*ip);
+        self.v4.lookup_or_allocate(domain, ttl_seconds)
+    }
+
+    fn lookup_or_allocate_v6(
+        &mut self,
+        domain: &str,
+        ttl_seconds: Option<u64>,
+    ) -> Option<Ipv6Addr> {
+        if !self.enabled {
+            return None;
+        }
+        self.v6.lookup_or_allocate(domain, ttl_seconds)
+    }
+
+    fn lookup_domain_by_ipv4(&mut self, ip: Ipv4Addr) -> Option<String> {
+        self.v4.lookup_domain_by_ip(ip)
+    }
+
+    fn lookup_domain_by_ipv6(&mut self, ip: Ipv6Addr) -> Option<String> {
+        self.v6.lookup_domain_by_ip(ip)
+    }
+}
+
+impl FakeIpPoolV4 {
+    fn lookup_or_allocate(&mut self, domain: &str, ttl_seconds: Option<u64>) -> Option<Ipv4Addr> {
+        let now = Instant::now();
+        self.sweep_expired(now);
+        let ttl = Duration::from_secs(ttl_seconds.unwrap_or(self.default_ttl.as_secs()).max(1));
+        if let Some(lease) = self.forward.get_mut(domain) {
+            lease.expires_at = now + ttl;
+            lease.last_used_at = now;
+            return Some(lease.ip);
         }
         let capacity = self.range_size.saturating_sub(2);
         if capacity == 0 {
@@ -572,11 +690,133 @@ impl FakeIpState {
             if self.reverse.contains_key(&ip) {
                 continue;
             }
-            self.forward.insert(domain.to_string(), ip);
+            self.forward.insert(
+                domain.to_string(),
+                FakeIpLease {
+                    ip,
+                    expires_at: now + ttl,
+                    last_used_at: now,
+                },
+            );
             self.reverse.insert(ip, domain.to_string());
             return Some(ip);
         }
+        self.evict_oldest();
+        self.lookup_or_allocate(domain, ttl_seconds)
+    }
+
+    fn lookup_domain_by_ip(&mut self, ip: Ipv4Addr) -> Option<String> {
+        let now = Instant::now();
+        self.sweep_expired(now);
+        let domain = self.reverse.get(&ip)?.clone();
+        if let Some(lease) = self.forward.get_mut(&domain) {
+            lease.last_used_at = now;
+            return Some(domain);
+        }
+        self.reverse.remove(&ip);
         None
+    }
+
+    fn sweep_expired(&mut self, now: Instant) {
+        let expired = self
+            .forward
+            .iter()
+            .filter_map(|(domain, lease)| (lease.expires_at <= now).then_some((domain.clone(), lease.ip)))
+            .collect::<Vec<_>>();
+        for (domain, ip) in expired {
+            self.forward.remove(&domain);
+            self.reverse.remove(&ip);
+        }
+    }
+
+    fn evict_oldest(&mut self) {
+        let Some((domain, ip)) = self
+            .forward
+            .iter()
+            .min_by_key(|(_, lease)| lease.last_used_at)
+            .map(|(domain, lease)| (domain.clone(), lease.ip))
+        else {
+            return;
+        };
+        self.forward.remove(&domain);
+        self.reverse.remove(&ip);
+    }
+}
+
+impl FakeIpPoolV6 {
+    fn lookup_or_allocate(&mut self, domain: &str, ttl_seconds: Option<u64>) -> Option<Ipv6Addr> {
+        let now = Instant::now();
+        self.sweep_expired(now);
+        let ttl = Duration::from_secs(ttl_seconds.unwrap_or(self.default_ttl.as_secs()).max(1));
+        if let Some(lease) = self.forward.get_mut(domain) {
+            lease.expires_at = now + ttl;
+            lease.last_used_at = now;
+            return Some(lease.ip);
+        }
+        let capacity = self.range_size.saturating_sub(2);
+        if capacity == 0 {
+            return None;
+        }
+        for _ in 0..capacity {
+            let offset = self.next_offset;
+            self.next_offset += 1;
+            if self.next_offset >= self.range_size.saturating_sub(1) {
+                self.next_offset = 1;
+            }
+            let ip = Ipv6Addr::from((self.range_start.saturating_add(u128::from(offset))).to_be_bytes());
+            if self.reverse.contains_key(&ip) {
+                continue;
+            }
+            self.forward.insert(
+                domain.to_string(),
+                FakeIpLease {
+                    ip,
+                    expires_at: now + ttl,
+                    last_used_at: now,
+                },
+            );
+            self.reverse.insert(ip, domain.to_string());
+            return Some(ip);
+        }
+        self.evict_oldest();
+        self.lookup_or_allocate(domain, ttl_seconds)
+    }
+
+    fn lookup_domain_by_ip(&mut self, ip: Ipv6Addr) -> Option<String> {
+        let now = Instant::now();
+        self.sweep_expired(now);
+        let domain = self.reverse.get(&ip)?.clone();
+        if let Some(lease) = self.forward.get_mut(&domain) {
+            lease.last_used_at = now;
+            return Some(domain);
+        }
+        self.reverse.remove(&ip);
+        None
+    }
+
+    fn sweep_expired(&mut self, now: Instant) {
+        let expired = self
+            .forward
+            .iter()
+            .filter_map(|(domain, lease)| (lease.expires_at <= now).then_some((domain.clone(), lease.ip)))
+            .collect::<Vec<_>>();
+        for (domain, ip) in expired {
+            self.forward.remove(&domain);
+            self.reverse.remove(&ip);
+        }
+    }
+
+    fn evict_oldest(&mut self) {
+        let Some((domain, ip)) = self
+            .forward
+            .iter()
+            .min_by_key(|(_, lease)| lease.last_used_at)
+            .map(|(domain, lease)| (domain.clone(), lease.ip))
+        else {
+            return;
+        };
+        self.forward.remove(&domain);
+        self.reverse.remove(&ip);
     }
 }
 
@@ -699,6 +939,13 @@ fn parse_ipv4_cidr(input: &str) -> Option<(u32, u8)> {
     let network = network.parse::<Ipv4Addr>().ok()?;
     let prefix = prefix.parse::<u8>().ok()?;
     (prefix <= 32).then_some((u32::from(network), prefix))
+}
+
+fn parse_ipv6_cidr(input: &str) -> Option<(u128, u8)> {
+    let (network, prefix) = input.split_once('/')?;
+    let network = network.parse::<Ipv6Addr>().ok()?;
+    let prefix = prefix.parse::<u8>().ok()?;
+    (prefix <= 128).then_some((u128::from_be_bytes(network.octets()), prefix))
 }
 
 fn normalize_fake_ip_domain(domain: &str) -> Option<String> {
@@ -847,7 +1094,7 @@ pub async fn connect_via_upstream(
     destination: &Destination,
 ) -> Result<BoxedProxyStream> {
     match upstream.mode.as_str() {
-        "direct" => TcpStream::connect(format!("{}:{}", destination.host, destination.port))
+        "direct" => TcpStream::connect(format_socket_target(&destination.host, destination.port))
             .await
             .map(|stream| Box::new(stream) as BoxedProxyStream)
             .map_err(Into::into),
@@ -982,7 +1229,7 @@ async fn connect_via_trojan(
     node: &ProxyNodeConfig,
     destination: &Destination,
 ) -> Result<BoxedProxyStream> {
-    let tcp = TcpStream::connect(format!("{}:{}", node.server, node.port)).await?;
+    let tcp = TcpStream::connect(format_socket_target(&node.server, node.port)).await?;
     let connector = build_tls_connector(node)?;
     let server_name = ServerName::try_from(
         node.sni
@@ -1001,7 +1248,7 @@ async fn connect_via_trojan(
 pub async fn connect_via_trojan_udp_associate(
     node: &ProxyNodeConfig,
 ) -> Result<TrojanUdpTransport> {
-    let tcp = TcpStream::connect(format!("{}:{}", node.server, node.port)).await?;
+    let tcp = TcpStream::connect(format_socket_target(&node.server, node.port)).await?;
     let connector = build_tls_connector(node)?;
     let server_name = ServerName::try_from(
         node.sni
@@ -1073,6 +1320,14 @@ pub fn destination_to_shadowsocks_address(destination: &Destination) -> Shadowso
         .parse::<IpAddr>()
         .map(|ip| ShadowsocksAddress::from(SocketAddr::new(ip, destination.port)))
         .unwrap_or_else(|_| ShadowsocksAddress::from((destination.host.clone(), destination.port)))
+}
+
+fn format_socket_target(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
 }
 
 pub fn parse_shadowsocks_cipher(node: &ProxyNodeConfig) -> Result<CipherKind> {
@@ -1705,6 +1960,7 @@ mod tests {
                     fake_ip: DnsFakeIpConfig {
                         enabled: true,
                         range: Some("198.18.0.0/15".to_string()),
+                        range_v6: Some("fd00:198:18::/48".to_string()),
                     },
                     ..CoreConfig::default().dns
                 },
@@ -1723,6 +1979,190 @@ mod tests {
 
         assert_eq!(restored.host, "example.com");
         assert_eq!(restored.port, 443);
+    }
+
+    #[test]
+    fn fake_ip_capacity_evicts_oldest_mapping() {
+        let metrics = Arc::new(MetricsBundle::new("rust-core", "fake-ip-evict").expect("metrics"));
+        let state = EngineState::new(
+            CoreConfig {
+                dns: DnsConfig {
+                    fake_ip: DnsFakeIpConfig {
+                        enabled: true,
+                        range: Some("198.18.0.0/30".to_string()),
+                        range_v6: Some("fd00:198:18::/126".to_string()),
+                    },
+                    ..CoreConfig::default().dns
+                },
+                ..CoreConfig::default()
+            },
+            metrics,
+        );
+
+        let first = state
+            .lookup_or_allocate_fake_ip_with_ttl("first.example", Some(30))
+            .expect("first fake ip");
+        let second = state
+            .lookup_or_allocate_fake_ip_with_ttl("second.example", Some(30))
+            .expect("second fake ip");
+        let third = state
+            .lookup_or_allocate_fake_ip_with_ttl("third.example", Some(30))
+            .expect("third fake ip");
+
+        assert_ne!(first, second);
+        assert!(third == first || third == second);
+
+        let restored = state.restore_fake_ip_destination(&Destination {
+            host: third.to_string(),
+            port: 443,
+        });
+        assert_eq!(restored.host, "third.example");
+    }
+
+    #[test]
+    fn fake_ip_ipv6_roundtrip_restores_domain() {
+        let metrics = Arc::new(MetricsBundle::new("rust-core", "fake-ip-v6").expect("metrics"));
+        let state = EngineState::new(
+            CoreConfig {
+                dns: DnsConfig {
+                    fake_ip: DnsFakeIpConfig {
+                        enabled: true,
+                        range: Some("198.18.0.0/15".to_string()),
+                        range_v6: Some("fd00:198:18::/48".to_string()),
+                    },
+                    ..CoreConfig::default().dns
+                },
+                ..CoreConfig::default()
+            },
+            metrics,
+        );
+
+        let fake_ip = state
+            .lookup_or_allocate_fake_ip_v6("example.com")
+            .expect("fake ipv6 assigned");
+        let restored = state.restore_fake_ip_destination(&Destination {
+            host: fake_ip.to_string(),
+            port: 443,
+        });
+
+        assert_eq!(restored.host, "example.com");
+        assert_eq!(restored.port, 443);
+        assert!(fake_ip.to_string().starts_with("fd00:198:18:"));
+    }
+
+    #[test]
+    fn fake_ip_ipv6_expiry_reclaims_mapping() {
+        let metrics = Arc::new(MetricsBundle::new("rust-core", "fake-ip-v6-ttl").expect("metrics"));
+        let state = EngineState::new(
+            CoreConfig {
+                dns: DnsConfig {
+                    fake_ip: DnsFakeIpConfig {
+                        enabled: true,
+                        range: Some("198.18.0.0/15".to_string()),
+                        range_v6: Some("fd00:198:18::/126".to_string()),
+                    },
+                    ..CoreConfig::default().dns
+                },
+                ..CoreConfig::default()
+            },
+            metrics,
+        );
+
+        let first = state
+            .lookup_or_allocate_fake_ip_v6_with_ttl("expire.example", Some(1))
+            .expect("first fake ipv6");
+        std::thread::sleep(Duration::from_secs(2));
+        let second = state
+            .lookup_or_allocate_fake_ip_v6_with_ttl("fresh.example", Some(30))
+            .expect("second fake ipv6");
+        let restored_first = state.restore_fake_ip_destination(&Destination {
+            host: first.to_string(),
+            port: 443,
+        });
+        let restored_second = state.restore_fake_ip_destination(&Destination {
+            host: second.to_string(),
+            port: 443,
+        });
+
+        assert_eq!(restored_first.host, first.to_string());
+        assert_eq!(restored_second.host, "fresh.example");
+    }
+
+    #[test]
+    fn fake_ip_dual_stack_allocations_do_not_collide() {
+        let metrics = Arc::new(MetricsBundle::new("rust-core", "fake-ip-dual").expect("metrics"));
+        let state = EngineState::new(
+            CoreConfig {
+                dns: DnsConfig {
+                    fake_ip: DnsFakeIpConfig {
+                        enabled: true,
+                        range: Some("198.18.0.0/15".to_string()),
+                        range_v6: Some("fd00:198:18::/48".to_string()),
+                    },
+                    ..CoreConfig::default().dns
+                },
+                ..CoreConfig::default()
+            },
+            metrics,
+        );
+
+        let fake_v4 = state
+            .lookup_or_allocate_fake_ip_v4("dual.example")
+            .expect("fake ipv4");
+        let fake_v6 = state
+            .lookup_or_allocate_fake_ip_v6("dual.example")
+            .expect("fake ipv6");
+
+        let restored_v4 = state.restore_fake_ip_destination(&Destination {
+            host: fake_v4.to_string(),
+            port: 80,
+        });
+        let restored_v6 = state.restore_fake_ip_destination(&Destination {
+            host: fake_v6.to_string(),
+            port: 443,
+        });
+
+        assert_eq!(restored_v4.host, "dual.example");
+        assert_eq!(restored_v6.host, "dual.example");
+        assert_ne!(fake_v4.to_string(), fake_v6.to_string());
+    }
+
+    #[test]
+    fn fake_ip_ipv6_capacity_evicts_oldest_mapping() {
+        let metrics = Arc::new(MetricsBundle::new("rust-core", "fake-ip-v6-evict").expect("metrics"));
+        let state = EngineState::new(
+            CoreConfig {
+                dns: DnsConfig {
+                    fake_ip: DnsFakeIpConfig {
+                        enabled: true,
+                        range: Some("198.18.0.0/15".to_string()),
+                        range_v6: Some("fd00:198:18::/126".to_string()),
+                    },
+                    ..CoreConfig::default().dns
+                },
+                ..CoreConfig::default()
+            },
+            metrics,
+        );
+
+        let first = state
+            .lookup_or_allocate_fake_ip_v6_with_ttl("first-v6.example", Some(30))
+            .expect("first fake ipv6");
+        let second = state
+            .lookup_or_allocate_fake_ip_v6_with_ttl("second-v6.example", Some(30))
+            .expect("second fake ipv6");
+        let third = state
+            .lookup_or_allocate_fake_ip_v6_with_ttl("third-v6.example", Some(30))
+            .expect("third fake ipv6");
+
+        assert_ne!(first, second);
+        assert!(third == first || third == second);
+
+        let restored = state.restore_fake_ip_destination(&Destination {
+            host: third.to_string(),
+            port: 443,
+        });
+        assert_eq!(restored.host, "third-v6.example");
     }
 
     async fn handle_ss_server_connection(

@@ -1,0 +1,80 @@
+id: realnode_fakeip_web_page_trojan_aaaa
+version: 1
+description: Open Google through the Trojan node with fake-ip AAAA enabled, validating IPv6 ULA fake-ip allocation and domain restoration under HTTPS traffic.
+execution:
+  mode: host
+  platform_targets: [macos-host]
+egress_mode: real_node
+node_fixture: 香港 01
+route_policy: force_proxy
+env_scope: local_private_only
+parameter_set:
+  name: realnode-fakeip-web-trojan-aaaa
+  dial_timeout_ms: 8000
+  idle_timeout_ms: 20000
+  dns_cache_ttl_seconds: 30
+  max_inflight_sessions: 32
+workload:
+  kind: web_page
+  url: https://www.google.com/
+  query_type: AAAA
+public_target_profile:
+  kind: public_https_page
+  url: https://www.google.com/
+topology:
+  ingress: socks
+  debug_listener:
+    enabled: true
+    protocol: socks5
+    listen: 0.0.0.0:1080
+  upstream:
+    mode: direct
+traffic_model:
+  protocol: tcp
+  concurrency: 4
+  requests_per_second: 8
+  payload_bytes: 4096
+network_profile:
+  latency_ms: 10
+  jitter_ms: 2
+  packet_loss_percent: 0.0
+  bandwidth_mbps: 50
+rule_profile:
+  mode: force-proxy
+  rules:
+    - action: proxy
+      match: match-all
+dns_profile:
+  strategy: system_first
+  mode: forward
+  cache: true
+  upstream: https://1.1.1.1/dns-query
+  prefer_system_resolvers: true
+  ipv6: true
+  fake_ip:
+    enabled: true
+    range: 198.18.0.0/15
+    range_v6: fd00:198:18::/48
+  servers:
+    - tag: system
+      type: system
+      detour: direct
+    - tag: cloudflare-doh-ip
+      type: doh
+      address: https://1.1.1.1/dns-query
+      detour: direct
+      ipv6: false
+      skip_cert_verify: true
+observability_profile:
+  metrics_interval_seconds: 5
+  log_level: info
+  capture_packets: true
+  capture_interfaces: [eth0]
+assertions:
+  success_rate_min: 0.95
+  latency_p95_ms_max: 5000
+  throughput_mbps_min: 1
+  active_sessions_max: 32
+comparability:
+  mode: advisory
+  baselines: [rust-core, sing-box]

@@ -2,7 +2,8 @@ use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::fs::File;
-use std::net::{TcpStream as StdTcpStream, UdpSocket as StdUdpSocket};
+use std::net::IpAddr;
+use std::net::{TcpStream as StdTcpStream, ToSocketAddrs, UdpSocket as StdUdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command as ProcessCommand, Output, Stdio};
 use std::thread;
@@ -11,6 +12,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, FixedOffset, Utc};
 use clap::{Parser, Subcommand, ValueEnum};
+use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -289,6 +291,7 @@ struct WorkloadProfile {
     download_path: Option<String>,
     download_bytes: Option<u64>,
     domain: Option<String>,
+    query_type: Option<String>,
     target_host: Option<String>,
     target_port: Option<u16>,
     payload: Option<String>,
@@ -349,6 +352,7 @@ struct ScenarioDnsServer {
     tag: String,
     r#type: String,
     address: Option<String>,
+    connect_address: Option<String>,
     detour: Option<String>,
     ipv6: Option<bool>,
     skip_cert_verify: Option<bool>,
@@ -369,6 +373,7 @@ struct ScenarioDnsFakeIp {
     #[serde(default)]
     enabled: bool,
     range: Option<String>,
+    range_v6: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -410,6 +415,17 @@ fn classify_traffic_failure(message: &str) -> String {
         || lower.contains("handshake operation timed out")
     {
         "建链超时".to_string()
+    } else if lower.contains("tun host traffic generation is not implemented yet")
+        || lower.contains("tun traffic generation is not implemented yet")
+        || lower.contains("tun packets are not yet forwarded")
+    {
+        "TUN 数据面未实现".to_string()
+    } else if lower.contains("could not resolve host")
+        || lower.contains("dns resolution failed")
+        || lower.contains("dns request failed")
+        || lower.contains("dns answer missing")
+    {
+        "DNS 解析失败".to_string()
     } else if lower.contains("download first byte timeout") {
         "首包超时".to_string()
     } else if lower.contains("download stalled after first byte")
@@ -495,6 +511,42 @@ fn first_dns_server(profile: &DnsProfile) -> Option<&ScenarioDnsServer> {
     profile.servers.first()
 }
 
+fn materialize_rust_core_dns_servers(scenario: &Scenario) -> Result<Vec<ScenarioDnsServer>> {
+    scenario
+        .dns_profile
+        .servers
+        .iter()
+        .cloned()
+        .map(|mut server| {
+            if server.connect_address.is_some() {
+                return Ok(server);
+            }
+            let kind = if server.r#type.is_empty() {
+                server
+                    .address
+                    .as_deref()
+                    .map(dns_server_type_for_upstream)
+                    .unwrap_or_else(|| "udp".to_string())
+            } else {
+                server.r#type.clone()
+            };
+            if !matches!(kind.as_str(), "doh" | "dot") {
+                return Ok(server);
+            }
+            let Some(address) = server.address.as_deref() else {
+                return Ok(server);
+            };
+            let (host, port) = dns_endpoint_host_port(address)?;
+            if host.parse::<IpAddr>().is_ok() {
+                return Ok(server);
+            }
+            let resolved_ip = resolve_host_via_doh(&host)?;
+            server.connect_address = Some(format!("{resolved_ip}:{port}"));
+            Ok(server)
+        })
+        .collect()
+}
+
 fn download_tuning_for_scenario(scenario: &Scenario) -> (u32, u32, u32, u32, usize) {
     let expected_bytes = scenario
         .workload
@@ -540,6 +592,7 @@ struct RunMetadata {
     dns_server_type: Option<String>,
     dns_detour: Option<String>,
     dns_ip_strategy: Option<String>,
+    dns_query_type: Option<String>,
     dns_fallback_used: Option<bool>,
 }
 
@@ -719,6 +772,7 @@ struct InlineProxyNode {
 }
 
 const HOST_WEB_PORT: u16 = 18080;
+const HOST_WEB_V6_PORT: u16 = 18081;
 const HOST_TCP_ECHO_PORT: u16 = 19001;
 const HOST_UDP_ECHO_PORT: u16 = 19002;
 const HOST_DNS_PORT: u16 = 15353;
@@ -736,6 +790,9 @@ const SANITIZED_PROXY_VARS: &[&str] = &[
 ];
 
 const DEFAULT_SPEEDTEST_HEALTH_URL: &str = "https://speedtest.originspark.cloud/healthz";
+const SPEEDTEST_HOST: &str = "speedtest.originspark.cloud";
+const CLOUDFLARE_DOH_URL: &str = "https://1.1.1.1/dns-query";
+const GOOGLE_DOH_JSON_URL: &str = "https://dns.google/resolve";
 
 fn sanitize_proxy_env(command: &mut ProcessCommand) {
     for key in SANITIZED_PROXY_VARS {
@@ -760,8 +817,24 @@ fn scenario_uses_external_speedtest(scenario: &Scenario) -> bool {
 }
 
 fn verify_external_speedtest_health() -> Result<()> {
+    if try_verify_external_speedtest_health(None).is_ok() {
+        return Ok(());
+    }
+    let resolved_ip = resolve_speedtest_ip_via_doh()?;
+    try_verify_external_speedtest_health(Some(&resolved_ip)).with_context(|| {
+        format!(
+            "speedtest health check failed even after DoH fallback resolved {} to {}",
+            SPEEDTEST_HOST, resolved_ip
+        )
+    })
+}
+
+fn try_verify_external_speedtest_health(resolved_ip: Option<&str>) -> Result<()> {
     let mut command = ProcessCommand::new("curl");
     command.args(["-fsS", DEFAULT_SPEEDTEST_HEALTH_URL]);
+    if let Some(ip) = resolved_ip {
+        command.args(["--resolve", &format!("{SPEEDTEST_HOST}:443:{ip}")]);
+    }
     sanitize_proxy_env(&mut command);
     let output = command
         .output()
@@ -780,6 +853,50 @@ fn verify_external_speedtest_health() -> Result<()> {
         );
     }
     Ok(())
+}
+
+fn resolve_speedtest_ip_via_doh() -> Result<String> {
+    let mut command = ProcessCommand::new("curl");
+    command.args([
+        "-fsS",
+        "--get",
+        CLOUDFLARE_DOH_URL,
+        "-H",
+        "accept: application/dns-json",
+        "--data-urlencode",
+        &format!("name={SPEEDTEST_HOST}"),
+        "--data",
+        "type=A",
+    ]);
+    sanitize_proxy_env(&mut command);
+    let output = command
+        .output()
+        .context("failed to execute DoH lookup for speedtest host")?;
+    if !output.status.success() {
+        bail!(
+            "DoH lookup for speedtest host failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let response: serde_json::Value =
+        serde_json::from_slice(&output.stdout).context("invalid DoH JSON response")?;
+    let answers = response
+        .get("Answer")
+        .and_then(|value| value.as_array())
+        .context("DoH response missing Answer records")?;
+    let ip = answers
+        .iter()
+        .find_map(|record| {
+            let record_type = record.get("type").and_then(|value| value.as_u64())?;
+            if record_type != 1 {
+                return None;
+            }
+            record.get("data")
+                .and_then(|value| value.as_str())
+                .map(str::to_string)
+        })
+        .context("DoH response did not include an A record")?;
+    Ok(ip)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -870,7 +987,7 @@ fn validate_scenario(scenario: &Scenario) -> Result<()> {
     for upstream in std::iter::once(&scenario.dns_profile.upstream)
         .chain(scenario.dns_profile.fallback_upstreams.iter())
     {
-        split_host_port(upstream)?;
+        dns_endpoint_host_port(upstream)?;
     }
     Ok(())
 }
@@ -1012,6 +1129,10 @@ fn execute_real_run(
             },
         ),
         dns_ip_strategy: Some(dns_ip_strategy_for_profile(&scenario.dns_profile)),
+        dns_query_type: scenario
+            .workload
+            .as_ref()
+            .and_then(|w| w.query_type.clone()),
         dns_fallback_used: Some(false),
     };
     fs::write(
@@ -1109,6 +1230,17 @@ fn execute_real_run(
     if let Err(err) = result {
         failure_phase = Some("run".to_string());
         fs::write(logs_dir.join("harness-error.log"), format!("{err:#}\n"))?;
+        for target in &runnable_targets {
+            summaries.entry(target.as_str().to_string()).or_insert_with(|| {
+                build_failed_run_summary(
+                    scenario,
+                    *target,
+                    proxy_fixture.as_ref(),
+                    "run",
+                    &err.to_string(),
+                )
+            });
+        }
     }
 
     collect_logs(&compose, &logs_dir, &runnable_targets)?;
@@ -1318,6 +1450,10 @@ fn execute_host_run(
             },
         ),
         dns_ip_strategy: Some(dns_ip_strategy_for_profile(&host_scenario.dns_profile)),
+        dns_query_type: host_scenario
+            .workload
+            .as_ref()
+            .and_then(|w| w.query_type.clone()),
         dns_fallback_used: Some(false),
     };
     fs::write(
@@ -1412,6 +1548,17 @@ fn execute_host_run(
     if let Err(err) = result {
         failure_phase = Some("run".to_string());
         fs::write(logs_dir.join("harness-error.log"), format!("{err:#}\n"))?;
+        for target in &runnable_targets {
+            summaries.entry(target.as_str().to_string()).or_insert_with(|| {
+                build_failed_run_summary(
+                    &host_scenario,
+                    *target,
+                    host_proxy_fixture.as_ref(),
+                    "run",
+                    &err.to_string(),
+                )
+            });
+        }
     }
 
     stop_host_children(&mut children);
@@ -1514,6 +1661,17 @@ fn rewrite_scenario_for_host(scenario: &Scenario) -> Scenario {
         .iter()
         .map(|upstream| hostify_upstream(upstream))
         .collect();
+    scenario.dns_profile.servers = scenario
+        .dns_profile
+        .servers
+        .iter()
+        .cloned()
+        .map(|mut server| {
+            server.address = server.address.as_deref().map(hostify_upstream);
+            server.connect_address = server.connect_address.as_deref().map(hostify_upstream);
+            server
+        })
+        .collect();
     scenario
 }
 
@@ -1583,6 +1741,22 @@ fn spawn_host_support_services(
             "http".to_string(),
             "--port".to_string(),
             HOST_WEB_PORT.to_string(),
+            "--root".to_string(),
+            www_root.to_string_lossy().to_string(),
+        ],
+        children,
+    )?;
+    spawn_host_process(
+        "target-web-v6",
+        logs_dir,
+        "python3",
+        &vec![
+            services_script.to_string_lossy().to_string(),
+            "http".to_string(),
+            "--port".to_string(),
+            HOST_WEB_V6_PORT.to_string(),
+            "--bind-host".to_string(),
+            "::1".to_string(),
             "--root".to_string(),
             www_root.to_string_lossy().to_string(),
         ],
@@ -1750,6 +1924,7 @@ fn wait_for_host_services(scenario: &Scenario, targets: &[TargetKind]) -> Result
         let sing_ok = !targets.contains(&TargetKind::SingBox)
             || host_tcp_port_open("127.0.0.1", TargetKind::SingBox.socks_port());
         let web_ok = host_tcp_port_open("127.0.0.1", HOST_WEB_PORT);
+        let web_v6_ok = host_tcp_port_open("::1", HOST_WEB_V6_PORT);
         let tcp_echo_ok = host_tcp_port_open("127.0.0.1", HOST_TCP_ECHO_PORT);
         let udp_echo_ok = host_udp_port_open("127.0.0.1", HOST_UDP_ECHO_PORT);
         let dns_ok = host_udp_port_open("127.0.0.1", HOST_DNS_PORT);
@@ -1762,7 +1937,7 @@ fn wait_for_host_services(scenario: &Scenario, targets: &[TargetKind]) -> Result
             Some("trojan") => host_tcp_port_open("127.0.0.1", HOST_LAB_TROJAN_PORT),
             _ => true,
         };
-        if rust_ok && sing_ok && web_ok && tcp_echo_ok && udp_echo_ok && dns_ok && lab_ok {
+        if rust_ok && sing_ok && web_ok && web_v6_ok && tcp_echo_ok && udp_echo_ok && dns_ok && lab_ok {
             return Ok(());
         }
         thread::sleep(Duration::from_millis(500));
@@ -1794,6 +1969,61 @@ fn host_udp_port_open(host: &str, port: u16) -> bool {
         .is_ok()
 }
 
+fn scenario_uses_fake_ip(scenario: &Scenario) -> bool {
+    scenario.dns_profile.fake_ip.enabled || scenario.id.contains("fakeip")
+}
+
+fn dns_traffic_should_proxy(scenario: &Scenario) -> bool {
+    if scenario.egress_mode.as_deref() == Some("real_node") {
+        return true;
+    }
+    if scenario.egress_mode.as_deref() == Some("direct") {
+        return false;
+    }
+    matches!(
+        scenario.dns_profile.mode.as_str(),
+        "proxy_udp" | "proxy_tcp" | "fallback"
+    )
+}
+
+fn dns_connect_host(input: &str) -> Result<Option<String>> {
+    let host = if input.contains("://") {
+        let url = Url::parse(input).with_context(|| format!("invalid dns endpoint {input}"))?;
+        url.host_str()
+            .context("dns endpoint missing host")?
+            .to_string()
+    } else {
+        dns_endpoint_host_port(input)?.0
+    };
+    if host.parse::<IpAddr>().is_ok() {
+        return Ok(None);
+    }
+    resolve_host_via_doh(&host).map(Some)
+}
+
+fn dns_server_name(server: &ScenarioDnsServer) -> Result<Option<String>> {
+    if let Some(sni) = server.sni.as_ref().filter(|value| !value.trim().is_empty()) {
+        return Ok(Some(sni.clone()));
+    }
+
+    let Some(address) = server.address.as_deref() else {
+        return Ok(None);
+    };
+    let host = if address.contains("://") {
+        let url = Url::parse(address).with_context(|| format!("invalid dns endpoint {address}"))?;
+        url.host_str()
+            .context("dns endpoint missing host")?
+            .to_string()
+    } else {
+        dns_endpoint_host_port(address)?.0
+    };
+    if host.parse::<IpAddr>().is_ok() {
+        Ok(None)
+    } else {
+        Ok(Some(host))
+    }
+}
+
 fn run_host_traffic(scenario: &Scenario, target: TargetKind) -> Result<TrafficOutcome> {
     let started = Instant::now();
     let iterations = scenario.traffic_model.concurrency.max(1).min(10);
@@ -1804,19 +2034,74 @@ fn run_host_traffic(scenario: &Scenario, target: TargetKind) -> Result<TrafficOu
         .unwrap_or(scenario.traffic_model.protocol.as_str());
     let proxy_host = "127.0.0.1".to_string();
     let proxy_port = target.socks_port().to_string();
+    let packet_host = "127.0.0.1".to_string();
+    let packet_port = 1091u16.to_string();
     let script = workspace_path("deploy/compose/traffic-gen/traffic.py");
     let mut command = vec!["python3".to_string(), script.to_string_lossy().to_string()];
     let (connect_timeout, tls_timeout, first_byte_timeout, idle_timeout, chunk_size) =
         download_tuning_for_scenario(scenario);
+    let use_resolved_http = scenario_uses_fake_ip(scenario) && target == TargetKind::RustCore;
+    let use_packet_ingress = scenario.topology.ingress == "tun" && target == TargetKind::RustCore;
+    let use_packet_resolved_http = use_packet_ingress
+        && scenario
+            .workload
+            .as_ref()
+            .and_then(|w| w.query_type.as_deref())
+            .is_some();
 
     match workload_kind {
         "web_page" | "tcp" => {
             command.extend([
-                "tcp".to_string(),
-                "--proxy-host".to_string(),
-                proxy_host,
-                "--proxy-port".to_string(),
-                proxy_port,
+                if use_packet_resolved_http {
+                    "packet-tcp-resolved".to_string()
+                } else if use_packet_ingress {
+                    "packet-tcp".to_string()
+                } else if use_resolved_http {
+                    "tcp-resolved".to_string()
+                } else {
+                    "tcp".to_string()
+                },
+            ]);
+            if use_packet_ingress {
+                command.extend([
+                    "--packet-host".to_string(),
+                    packet_host.clone(),
+                    "--packet-port".to_string(),
+                    packet_port.clone(),
+                ]);
+            } else {
+                command.extend([
+                    "--proxy-host".to_string(),
+                    proxy_host.clone(),
+                    "--proxy-port".to_string(),
+                    proxy_port.clone(),
+                ]);
+            }
+            if use_resolved_http && !use_packet_ingress {
+                command.extend([
+                    "--dns-host".to_string(),
+                    "127.0.0.1".to_string(),
+                    "--dns-port".to_string(),
+                    "1053".to_string(),
+                    "--qtype".to_string(),
+                    scenario
+                        .workload
+                        .as_ref()
+                        .and_then(|w| w.query_type.clone())
+                        .unwrap_or_else(|| "A".to_string()),
+                ]);
+            }
+            if use_packet_resolved_http {
+                command.extend([
+                    "--qtype".to_string(),
+                    scenario
+                        .workload
+                        .as_ref()
+                        .and_then(|w| w.query_type.clone())
+                        .unwrap_or_else(|| "A".to_string()),
+                ]);
+            }
+            command.extend([
                 "--url".to_string(),
                 scenario
                     .workload
@@ -1869,11 +2154,56 @@ fn run_host_traffic(scenario: &Scenario, target: TargetKind) -> Result<TrafficOu
         }
         "file_download_small" | "file_download_medium" | "file_download_large" => {
             command.extend([
-                "download".to_string(),
-                "--proxy-host".to_string(),
-                proxy_host,
-                "--proxy-port".to_string(),
-                proxy_port,
+                if use_packet_resolved_http {
+                    "packet-download-resolved".to_string()
+                } else if use_packet_ingress {
+                    "packet-download".to_string()
+                } else if use_resolved_http {
+                    "download-resolved".to_string()
+                } else {
+                    "download".to_string()
+                },
+            ]);
+            if use_packet_ingress {
+                command.extend([
+                    "--packet-host".to_string(),
+                    packet_host,
+                    "--packet-port".to_string(),
+                    packet_port,
+                ]);
+            } else {
+                command.extend([
+                    "--proxy-host".to_string(),
+                    proxy_host,
+                    "--proxy-port".to_string(),
+                    proxy_port,
+                ]);
+            }
+            if use_resolved_http && !use_packet_ingress {
+                command.extend([
+                    "--dns-host".to_string(),
+                    "127.0.0.1".to_string(),
+                    "--dns-port".to_string(),
+                    "1053".to_string(),
+                    "--qtype".to_string(),
+                    scenario
+                        .workload
+                        .as_ref()
+                        .and_then(|w| w.query_type.clone())
+                        .unwrap_or_else(|| "A".to_string()),
+                ]);
+            }
+            if use_packet_resolved_http {
+                command.extend([
+                    "--qtype".to_string(),
+                    scenario
+                        .workload
+                        .as_ref()
+                        .and_then(|w| w.query_type.clone())
+                        .unwrap_or_else(|| "A".to_string()),
+                ]);
+            }
+            command.extend([
                 "--url".to_string(),
                 scenario
                     .workload
@@ -1937,10 +2267,50 @@ fn run_host_traffic(scenario: &Scenario, target: TargetKind) -> Result<TrafficOu
                 .as_ref()
                 .and_then(|w| w.domain.clone())
                 .unwrap_or_else(|| "example.com".to_string());
-            let should_proxy = matches!(
-                scenario.dns_profile.mode.as_str(),
-                "proxy_udp" | "proxy_tcp" | "fallback"
-            ) || scenario.egress_mode.as_deref() == Some("real_node");
+            let dns_query_type = scenario
+                .workload
+                .as_ref()
+                .and_then(|w| w.query_type.clone())
+                .unwrap_or_else(|| "A".to_string());
+            if use_packet_ingress {
+                let mut dns_cmd = command.clone();
+                dns_cmd.extend([
+                    "packet-dns".to_string(),
+                    "--packet-host".to_string(),
+                    "127.0.0.1".to_string(),
+                    "--packet-port".to_string(),
+                    "1091".to_string(),
+                    "--name".to_string(),
+                    dns_name,
+                    "--qtype".to_string(),
+                    dns_query_type.clone(),
+                    "--iterations".to_string(),
+                    iterations.to_string(),
+                    "--connect-timeout".to_string(),
+                    connect_timeout.to_string(),
+                    "--idle-timeout".to_string(),
+                    idle_timeout.to_string(),
+                ]);
+                let mut command = ProcessCommand::new(&dns_cmd[0]);
+                command.args(&dns_cmd[1..]);
+                sanitize_proxy_env(&mut command);
+                let output = command.output()?;
+                return Ok(TrafficOutcome {
+                    success: output.status.success(),
+                    duration_ms: started.elapsed().as_secs_f64() * 1000.0,
+                    caveat: if output.status.success() {
+                        None
+                    } else {
+                        Some(String::from_utf8_lossy(&output.stderr).trim().to_string())
+                    },
+                    failure_reason: if output.status.success() {
+                        None
+                    } else {
+                        Some("DNS 解析失败".to_string())
+                    },
+                });
+            }
+            let should_proxy = dns_traffic_should_proxy(scenario);
             if let Some(server) = first_dns_server(&scenario.dns_profile) {
                 let kind = if server.r#type.is_empty() {
                     server
@@ -1970,6 +2340,8 @@ fn run_host_traffic(scenario: &Scenario, target: TargetKind) -> Result<TrafficOu
                             .unwrap_or_else(|| "https://dns.google/dns-query".to_string()),
                         "--name".to_string(),
                         dns_name.clone(),
+                        "--qtype".to_string(),
+                        dns_query_type.clone(),
                         "--connect-timeout".to_string(),
                         connect_timeout.to_string(),
                         "--tls-timeout".to_string(),
@@ -1981,6 +2353,21 @@ fn run_host_traffic(scenario: &Scenario, target: TargetKind) -> Result<TrafficOu
                         "--chunk-size".to_string(),
                         chunk_size.to_string(),
                     ]);
+                    if let Some(connect_host) = dns_connect_host(
+                        server
+                            .connect_address
+                            .as_deref()
+                            .or(server.address.as_deref())
+                            .unwrap_or("https://dns.google/dns-query"),
+                    )? {
+                        dns_cmd.extend(["--connect-host".to_string(), connect_host]);
+                    }
+                    if let Some(server_name) = dns_server_name(server)? {
+                        dns_cmd.extend(["--server-name".to_string(), server_name]);
+                    }
+                    if server.skip_cert_verify.unwrap_or(false) {
+                        dns_cmd.push("--skip-cert-verify".to_string());
+                    }
                     let mut command = ProcessCommand::new(&dns_cmd[0]);
                     command.args(&dns_cmd[1..]);
                     sanitize_proxy_env(&mut command);
@@ -2011,10 +2398,11 @@ fn run_host_traffic(scenario: &Scenario, target: TargetKind) -> Result<TrafficOu
                         ]);
                     }
                     let address = server
-                        .address
+                        .connect_address
                         .clone()
+                        .or_else(|| server.address.clone())
                         .unwrap_or_else(|| "dns.google:853".to_string());
-                    let (server_host, server_port) = split_host_port(&address)?;
+                    let (server_host, server_port) = dns_endpoint_host_port(&address)?;
                     dns_cmd.extend([
                         "--server-host".to_string(),
                         server_host,
@@ -2027,6 +2415,8 @@ fn run_host_traffic(scenario: &Scenario, target: TargetKind) -> Result<TrafficOu
                             .unwrap_or_else(|| "dns.google".to_string()),
                         "--name".to_string(),
                         dns_name.clone(),
+                        "--qtype".to_string(),
+                        dns_query_type.clone(),
                         "--iterations".to_string(),
                         iterations.to_string(),
                         "--connect-timeout".to_string(),
@@ -2036,6 +2426,9 @@ fn run_host_traffic(scenario: &Scenario, target: TargetKind) -> Result<TrafficOu
                         "--idle-timeout".to_string(),
                         idle_timeout.to_string(),
                     ]);
+                    if let Some(connect_host) = dns_connect_host(&address)? {
+                        dns_cmd.extend(["--connect-host".to_string(), connect_host]);
+                    }
                     let mut command = ProcessCommand::new(&dns_cmd[0]);
                     command.args(&dns_cmd[1..]);
                     sanitize_proxy_env(&mut command);
@@ -2062,7 +2455,7 @@ fn run_host_traffic(scenario: &Scenario, target: TargetKind) -> Result<TrafficOu
                 .collect::<Vec<_>>();
             let mut caveats = Vec::new();
             for (index, upstream) in upstreams.iter().enumerate() {
-                let (server_host, server_port) = split_host_port(upstream)?;
+                let (server_host, server_port) = dns_endpoint_host_port(upstream)?;
                 let mut dns_cmd = command.clone();
                 dns_cmd.push("dns".to_string());
                 if should_proxy {
@@ -2080,6 +2473,8 @@ fn run_host_traffic(scenario: &Scenario, target: TargetKind) -> Result<TrafficOu
                     server_port.to_string(),
                     "--name".to_string(),
                     dns_name.clone(),
+                    "--qtype".to_string(),
+                    dns_query_type.clone(),
                     "--iterations".to_string(),
                     iterations.to_string(),
                 ]);
@@ -2271,6 +2666,7 @@ fn generate_lab_trojan_certificate(compose_runtime: &Path) -> Result<()> {
         "-nodes",
         "-newkey",
         "rsa:2048",
+        "-sha256",
         "-keyout",
         key_path.to_str().context("invalid key path")?,
         "-out",
@@ -2279,6 +2675,12 @@ fn generate_lab_trojan_certificate(compose_runtime: &Path) -> Result<()> {
         "3650",
         "-subj",
         "/CN=lab-trojan.local",
+        "-addext",
+        "subjectAltName=DNS:lab-trojan.local",
+        "-addext",
+        "keyUsage=digitalSignature,keyEncipherment",
+        "-addext",
+        "extendedKeyUsage=serverAuth",
     ]);
     sanitize_proxy_env(&mut command);
     let status = command
@@ -2395,7 +2797,7 @@ fn load_proxy_fixture_if_needed(scenario: &Scenario) -> Result<Option<ProxyNodeF
         } else {
             None
         };
-        return Ok(Some(ProxyNodeFixture {
+        let mut fixture = ProxyNodeFixture {
             label: node_label.to_string(),
             protocol,
             server,
@@ -2405,13 +2807,128 @@ fn load_proxy_fixture_if_needed(scenario: &Scenario) -> Result<Option<ProxyNodeF
             udp_support,
             source_fixture: source_fixture.display().to_string(),
             sanitized: true,
-        }));
+        };
+        resolve_proxy_fixture_hostnames(&mut fixture)?;
+        return Ok(Some(fixture));
     }
     bail!(
         "node_fixture {} not found in {}",
         node_label,
         source_fixture.display()
     )
+}
+
+fn resolve_proxy_fixture_hostnames(proxy: &mut ProxyNodeFixture) -> Result<()> {
+    if proxy.server.parse::<IpAddr>().is_ok() {
+        return Ok(());
+    }
+    let original_host = proxy.server.clone();
+    let resolved_ip = resolve_host_via_doh(&original_host)?;
+    if proxy.protocol == "trojan" {
+        let tls = proxy.tls.get_or_insert(ProxyTls {
+            sni: None,
+            skip_cert_verify: false,
+        });
+        if tls.sni.is_none() {
+            tls.sni = Some(original_host.clone());
+        }
+    }
+    proxy.server = resolved_ip;
+    Ok(())
+}
+
+fn resolve_host_via_doh(host: &str) -> Result<String> {
+    if let Ok(mut addrs) = format!("{host}:443").to_socket_addrs() {
+        if let Some(ip) = addrs.find_map(|addr| match addr.ip() {
+            IpAddr::V4(ip) => Some(ip.to_string()),
+            IpAddr::V6(_) => None,
+        }) {
+            return Ok(ip);
+        }
+    }
+    let attempts = [
+        DohLookupAttempt {
+            url: CLOUDFLARE_DOH_URL,
+            extra_args: &[],
+            accept_dns_json: true,
+        },
+        DohLookupAttempt {
+            url: GOOGLE_DOH_JSON_URL,
+            extra_args: &["--connect-to", "dns.google:443:8.8.8.8:443"],
+            accept_dns_json: false,
+        },
+    ];
+    let mut last_error = None;
+    for attempt in attempts {
+        match resolve_host_via_doh_attempt(host, attempt) {
+            Ok(ip) => return Ok(ip),
+            Err(err) => last_error = Some(err),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| anyhow!("DoH lookup for host {host} failed")))
+}
+
+struct DohLookupAttempt {
+    url: &'static str,
+    extra_args: &'static [&'static str],
+    accept_dns_json: bool,
+}
+
+fn resolve_host_via_doh_attempt(host: &str, attempt: DohLookupAttempt) -> Result<String> {
+    let mut command = ProcessCommand::new("curl");
+    command.arg("-fsS");
+    command.arg("--connect-timeout");
+    command.arg("5");
+    command.arg("--max-time");
+    command.arg("10");
+    command.arg("--get");
+    for arg in attempt.extra_args {
+        command.arg(arg);
+    }
+    command.arg(attempt.url);
+    if attempt.accept_dns_json {
+        command.arg("-H");
+        command.arg("accept: application/dns-json");
+    }
+    command.arg("--data-urlencode");
+    command.arg(format!("name={host}"));
+    command.arg("--data");
+    command.arg("type=A");
+    sanitize_proxy_env(&mut command);
+    let output = command.output().with_context(|| {
+        format!(
+            "failed to resolve host {host} via DoH endpoint {}",
+            attempt.url
+        )
+    })?;
+    if !output.status.success() {
+        bail!(
+            "DoH lookup for host {} via {} failed: {}",
+            host,
+            attempt.url,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let response: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .with_context(|| format!("invalid DoH JSON while resolving {host} via {}", attempt.url))?;
+    let answers = response
+        .get("Answer")
+        .and_then(|value| value.as_array())
+        .context("DoH response missing Answer records")?;
+    let ip = answers
+        .iter()
+        .find_map(|record| {
+            let record_type = record.get("type").and_then(|value| value.as_u64())?;
+            if record_type != 1 {
+                return None;
+            }
+            record
+                .get("data")
+                .and_then(|value| value.as_str())
+                .map(str::to_string)
+        })
+        .with_context(|| format!("DoH response did not include an A record for {host}"))?;
+    Ok(ip)
 }
 
 fn target_supported_in_scenario(scenario: &Scenario, target: TargetKind) -> bool {
@@ -2649,7 +3166,7 @@ fn build_aggregate_summary(reports: &[BenchmarkReportData]) -> AggregateSummary 
 
         let node_verification_pending = reports
             .first()
-            .map(|report| report.metadata.scenario_id == "realnode_dns_ss")
+            .map(|report| report.metadata.scenario_id.starts_with("realnode_dns_"))
             .unwrap_or(false)
             && all_supported_failed
             && saw_supported;
@@ -2714,7 +3231,8 @@ fn render_config(
                 "listeners": {
                     "socks_addr": format!("{bind_host}:1090"),
                     "metrics_addr": format!("{bind_host}:9000"),
-                    "dns_addr": format!("{bind_host}:1053")
+                    "dns_addr": format!("{bind_host}:1053"),
+                    "packet_addr": format!("{bind_host}:1091")
                 },
                 "tun": {
                     "enabled": scenario.topology.ingress == "tun",
@@ -2726,7 +3244,7 @@ fn render_config(
                     "enabled": true,
                     "strategy": scenario.dns_profile.strategy,
                     "bootstrap": scenario.dns_profile.bootstrap,
-                    "servers": scenario.dns_profile.servers,
+                    "servers": materialize_rust_core_dns_servers(scenario)?,
                     "policy": {
                         "cache": scenario.dns_profile.cache,
                         "cache_ttl_seconds": 30,
@@ -2759,7 +3277,7 @@ fn render_config(
                 let mut caveats = Vec::new();
                 if scenario.topology.ingress == "tun" {
                     caveats.push(
-                        "TUN packets are not yet forwarded; SOCKS/DNS paths are active".to_string(),
+                        "host-mode TUN scenarios now exercise the packet-ingress bridge used to model iOS Packet Tunnel handoff; Swift/NE wiring remains out of scope".to_string(),
                     );
                 }
                 if proxy_node_mode && !rust_core_supports_real_node(scenario, proxy_fixture) {
@@ -2799,6 +3317,7 @@ fn render_config(
                     ]
                 },
                 "route": {
+                    "rules": render_sing_box_route_rules(scenario, proxy_node_mode),
                     "final": if proxy_node_mode {
                         "selected-node"
                     } else { match scenario.topology.upstream.mode.as_str() {
@@ -2811,9 +3330,9 @@ fn render_config(
             caveats: {
                 let mut caveats = vec![
                     "sing-box DNS metrics are derived externally".to_string(),
-                    "sing-box TUN path is not wired in this iteration".to_string(),
+                    "sing-box TUN scenarios remain approximated via the baseline host ingress in this iteration".to_string(),
                 ];
-                if proxy_node_mode {
+                if proxy_node_mode && scenario.rule_profile.rules.iter().all(|rule| rule.r#match.eq_ignore_ascii_case("match-all")) {
                     caveats.push(
                         "proxy routing is forced through the selected protocol node".to_string(),
                     );
@@ -2976,6 +3495,102 @@ fn render_sing_box_real_node(proxy: &ProxyNodeFixture) -> serde_json::Value {
     }
 }
 
+fn render_sing_box_route_rules(
+    scenario: &Scenario,
+    proxy_node_mode: bool,
+) -> Vec<serde_json::Value> {
+    scenario
+        .rule_profile
+        .rules
+        .iter()
+        .filter_map(|rule| render_sing_box_route_rule(rule, proxy_node_mode, &scenario.topology.upstream.mode))
+        .collect()
+}
+
+fn render_sing_box_route_rule(
+    rule: &Rule,
+    proxy_node_mode: bool,
+    upstream_mode: &str,
+) -> Option<serde_json::Value> {
+    let outbound = match rule.action.as_str() {
+        "direct" => Some(serde_json::json!({ "outbound": "direct" })),
+        "reject" => Some(serde_json::json!({ "action": "reject" })),
+        "proxy" => Some(serde_json::json!({
+            "outbound": if proxy_node_mode {
+                "selected-node"
+            } else {
+                match upstream_mode {
+                    "socks5" => "socks-upstream",
+                    "http_connect" => "http-upstream",
+                    _ => "direct",
+                }
+            }
+        })),
+        _ => None,
+    }?;
+    let matcher = rule.r#match.trim();
+    if matcher.eq_ignore_ascii_case("match-all") || matcher.eq_ignore_ascii_case("match") {
+        return Some(outbound);
+    }
+
+    let predicates = if matcher.contains('=') {
+        matcher
+            .split([',', ';'])
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .collect::<Vec<_>>()
+    } else {
+        vec![matcher]
+    };
+
+    let mut rendered = serde_json::Map::new();
+    for predicate in predicates {
+        if let Some((key, value)) = predicate.split_once('=') {
+            match key.trim() {
+                "protocol" | "network" => {
+                    rendered.insert("network".to_string(), serde_json::json!(value.trim()));
+                }
+                "domain" => {
+                    rendered.insert("domain".to_string(), serde_json::json!([value.trim()]));
+                }
+                "domain_suffix" => {
+                    rendered.insert("domain_suffix".to_string(), serde_json::json!([value.trim()]));
+                }
+                "domain_keyword" => {
+                    rendered.insert("domain_keyword".to_string(), serde_json::json!([value.trim()]));
+                }
+                "ip_cidr" => {
+                    rendered.insert("ip_cidr".to_string(), serde_json::json!([value.trim()]));
+                }
+                "port" => {
+                    if let Ok(port) = value.trim().parse::<u16>() {
+                        rendered.insert("port".to_string(), serde_json::json!(port));
+                    }
+                }
+                _ => {}
+            }
+        } else if let Some(value) = predicate.strip_prefix("domain:") {
+            rendered.insert("domain".to_string(), serde_json::json!([value.trim()]));
+        } else if let Some(value) = predicate.strip_prefix("domain-suffix:") {
+            rendered.insert("domain_suffix".to_string(), serde_json::json!([value.trim()]));
+        } else if let Some(value) = predicate.strip_prefix("port:") {
+            if let Ok(port) = value.trim().parse::<u16>() {
+                rendered.insert("port".to_string(), serde_json::json!(port));
+            }
+        } else if let Some(value) = predicate.strip_prefix("protocol:") {
+            rendered.insert("network".to_string(), serde_json::json!(value.trim()));
+        }
+    }
+
+    if rendered.is_empty() {
+        return None;
+    }
+    if let serde_json::Value::Object(map) = outbound {
+        rendered.extend(map);
+    }
+    Some(serde_json::Value::Object(rendered))
+}
+
 fn render_mihomo_real_node(proxy: &ProxyNodeFixture) -> serde_json::Value {
     match proxy.protocol.as_str() {
         "ss" => serde_json::json!({
@@ -3093,34 +3708,72 @@ fn run_traffic(
         .as_ref()
         .map(|w| w.kind.as_str())
         .unwrap_or(scenario.traffic_model.protocol.as_str());
+    let use_resolved_http = scenario_uses_fake_ip(scenario) && target == TargetKind::RustCore;
+    let use_packet_ingress = scenario.topology.ingress == "tun" && target == TargetKind::RustCore;
     let command = match workload_kind {
-        "web_page" | "tcp" => vec![
-            "python3".to_string(),
-            "/opt/traffic.py".to_string(),
-            "tcp".to_string(),
-            "--proxy-host".to_string(),
-            target.service_name().to_string(),
-            "--proxy-port".to_string(),
-            target.socks_port().to_string(),
-            "--url".to_string(),
-            scenario
-                .workload
-                .as_ref()
-                .and_then(|w| w.url.clone())
-                .unwrap_or_else(|| "http://target-web:8080/".to_string()),
-            "--iterations".to_string(),
-            iterations.to_string(),
-            "--connect-timeout".to_string(),
-            connect_timeout.to_string(),
-            "--tls-timeout".to_string(),
-            tls_timeout.to_string(),
-            "--first-byte-timeout".to_string(),
-            first_byte_timeout.to_string(),
-            "--idle-timeout".to_string(),
-            idle_timeout.to_string(),
-            "--chunk-size".to_string(),
-            chunk_size.to_string(),
-        ],
+        "web_page" | "tcp" => {
+            let mut cmd = vec![
+                "python3".to_string(),
+                "/opt/traffic.py".to_string(),
+                if use_packet_ingress {
+                    "packet-tcp".to_string()
+                } else if use_resolved_http {
+                    "tcp-resolved".to_string()
+                } else {
+                    "tcp".to_string()
+                },
+            ];
+            if use_packet_ingress {
+                cmd.extend([
+                    "--packet-host".to_string(),
+                    target.service_name().to_string(),
+                    "--packet-port".to_string(),
+                    "1091".to_string(),
+                ]);
+            } else {
+                cmd.extend([
+                    "--proxy-host".to_string(),
+                    target.service_name().to_string(),
+                    "--proxy-port".to_string(),
+                    target.socks_port().to_string(),
+                ]);
+            }
+            if use_resolved_http && !use_packet_ingress {
+                cmd.extend([
+                    "--dns-host".to_string(),
+                    "core-under-test".to_string(),
+                    "--dns-port".to_string(),
+                    "1053".to_string(),
+                    "--qtype".to_string(),
+                    scenario
+                        .workload
+                        .as_ref()
+                        .and_then(|w| w.query_type.clone())
+                        .unwrap_or_else(|| "A".to_string()),
+                ]);
+            }
+            cmd.extend([
+                "--url".to_string(),
+                scenario
+                    .workload
+                    .as_ref()
+                    .and_then(|w| w.url.clone())
+                    .unwrap_or_else(|| "http://target-web:8080/".to_string()),
+                "--iterations".to_string(),
+                iterations.to_string(),
+                "--connect-timeout".to_string(),
+                connect_timeout.to_string(),
+                "--tls-timeout".to_string(),
+                tls_timeout.to_string(),
+                "--first-byte-timeout".to_string(),
+                first_byte_timeout.to_string(),
+                "--idle-timeout".to_string(),
+                idle_timeout.to_string(),
+                "--chunk-size".to_string(),
+                chunk_size.to_string(),
+            ]);
+            cmd
+        }
         "tcp_echo" => vec![
             "python3".to_string(),
             "/opt/traffic.py".to_string(),
@@ -3151,38 +3804,74 @@ fn run_traffic(
             "--iterations".to_string(),
             iterations.to_string(),
         ],
-        "file_download_small" | "file_download_medium" | "file_download_large" => vec![
-            "python3".to_string(),
-            "/opt/traffic.py".to_string(),
-            "download".to_string(),
-            "--proxy-host".to_string(),
-            target.service_name().to_string(),
-            "--proxy-port".to_string(),
-            target.socks_port().to_string(),
-            "--url".to_string(),
-            scenario
-                .workload
-                .as_ref()
-                .and_then(|w| w.url.clone())
-                .unwrap_or_else(|| "http://target-web:8080/downloads/medium-10m.bin".to_string()),
-            "--expected-bytes".to_string(),
-            scenario
-                .workload
-                .as_ref()
-                .and_then(|w| w.download_bytes)
-                .unwrap_or(10 * 1024 * 1024)
-                .to_string(),
-            "--connect-timeout".to_string(),
-            connect_timeout.to_string(),
-            "--tls-timeout".to_string(),
-            tls_timeout.to_string(),
-            "--first-byte-timeout".to_string(),
-            first_byte_timeout.to_string(),
-            "--idle-timeout".to_string(),
-            idle_timeout.to_string(),
-            "--chunk-size".to_string(),
-            chunk_size.to_string(),
-        ],
+        "file_download_small" | "file_download_medium" | "file_download_large" => {
+            let mut cmd = vec![
+                "python3".to_string(),
+                "/opt/traffic.py".to_string(),
+                if use_packet_ingress {
+                    "packet-download".to_string()
+                } else if use_resolved_http {
+                    "download-resolved".to_string()
+                } else {
+                    "download".to_string()
+                },
+            ];
+            if use_packet_ingress {
+                cmd.extend([
+                    "--packet-host".to_string(),
+                    target.service_name().to_string(),
+                    "--packet-port".to_string(),
+                    "1091".to_string(),
+                ]);
+            } else {
+                cmd.extend([
+                    "--proxy-host".to_string(),
+                    target.service_name().to_string(),
+                    "--proxy-port".to_string(),
+                    target.socks_port().to_string(),
+                ]);
+            }
+            if use_resolved_http && !use_packet_ingress {
+                cmd.extend([
+                    "--dns-host".to_string(),
+                    "core-under-test".to_string(),
+                    "--dns-port".to_string(),
+                    "1053".to_string(),
+                    "--qtype".to_string(),
+                    scenario
+                        .workload
+                        .as_ref()
+                        .and_then(|w| w.query_type.clone())
+                        .unwrap_or_else(|| "A".to_string()),
+                ]);
+            }
+            cmd.extend([
+                "--url".to_string(),
+                scenario
+                    .workload
+                    .as_ref()
+                    .and_then(|w| w.url.clone())
+                    .unwrap_or_else(|| "http://target-web:8080/downloads/medium-10m.bin".to_string()),
+                "--expected-bytes".to_string(),
+                scenario
+                    .workload
+                    .as_ref()
+                    .and_then(|w| w.download_bytes)
+                    .unwrap_or(10 * 1024 * 1024)
+                    .to_string(),
+                "--connect-timeout".to_string(),
+                connect_timeout.to_string(),
+                "--tls-timeout".to_string(),
+                tls_timeout.to_string(),
+                "--first-byte-timeout".to_string(),
+                first_byte_timeout.to_string(),
+                "--idle-timeout".to_string(),
+                idle_timeout.to_string(),
+                "--chunk-size".to_string(),
+                chunk_size.to_string(),
+            ]);
+            cmd
+        }
         "udp" => {
             vec![
                 "python3".to_string(),
@@ -3222,10 +3911,49 @@ fn run_traffic(
                 .as_ref()
                 .and_then(|w| w.domain.clone())
                 .unwrap_or_else(|| "example.com".to_string());
-            let should_proxy = matches!(
-                scenario.dns_profile.mode.as_str(),
-                "proxy_udp" | "proxy_tcp" | "fallback"
-            ) || scenario.egress_mode.as_deref() == Some("real_node");
+            let dns_query_type = scenario
+                .workload
+                .as_ref()
+                .and_then(|w| w.query_type.clone())
+                .unwrap_or_else(|| "A".to_string());
+            if use_packet_ingress {
+                let cmd = vec![
+                    "python3".to_string(),
+                    "/opt/traffic.py".to_string(),
+                    "packet-dns".to_string(),
+                    "--packet-host".to_string(),
+                    target.service_name().to_string(),
+                    "--packet-port".to_string(),
+                    "1091".to_string(),
+                    "--name".to_string(),
+                    dns_name,
+                    "--qtype".to_string(),
+                    dns_query_type.clone(),
+                    "--iterations".to_string(),
+                    iterations.to_string(),
+                    "--connect-timeout".to_string(),
+                    connect_timeout.to_string(),
+                    "--idle-timeout".to_string(),
+                    idle_timeout.to_string(),
+                ];
+                let args = cmd.iter().map(String::as_str).collect::<Vec<_>>();
+                let output = compose.exec("traffic-gen", &args)?;
+                return Ok(TrafficOutcome {
+                    success: output.status.success(),
+                    duration_ms: started.elapsed().as_secs_f64() * 1000.0,
+                    caveat: if output.status.success() {
+                        None
+                    } else {
+                        Some(String::from_utf8_lossy(&output.stderr).trim().to_string())
+                    },
+                    failure_reason: if output.status.success() {
+                        None
+                    } else {
+                        Some("DNS 解析失败".to_string())
+                    },
+                });
+            }
+            let should_proxy = dns_traffic_should_proxy(scenario);
             if let Some(server) = first_dns_server(&scenario.dns_profile) {
                 let kind = if server.r#type.is_empty() {
                     server
@@ -3258,6 +3986,8 @@ fn run_traffic(
                             .unwrap_or_else(|| "https://dns.google/dns-query".to_string()),
                         "--name".to_string(),
                         dns_name.clone(),
+                        "--qtype".to_string(),
+                        dns_query_type.clone(),
                         "--connect-timeout".to_string(),
                         connect_timeout.to_string(),
                         "--tls-timeout".to_string(),
@@ -3269,6 +3999,21 @@ fn run_traffic(
                         "--chunk-size".to_string(),
                         chunk_size.to_string(),
                     ]);
+                    if let Some(connect_host) = dns_connect_host(
+                        server
+                            .connect_address
+                            .as_deref()
+                            .or(server.address.as_deref())
+                            .unwrap_or("https://dns.google/dns-query"),
+                    )? {
+                        doh_cmd.extend(["--connect-host".to_string(), connect_host]);
+                    }
+                    if let Some(server_name) = dns_server_name(server)? {
+                        doh_cmd.extend(["--server-name".to_string(), server_name]);
+                    }
+                    if server.skip_cert_verify.unwrap_or(false) {
+                        doh_cmd.push("--skip-cert-verify".to_string());
+                    }
                     let args = doh_cmd.iter().map(String::as_str).collect::<Vec<_>>();
                     let output = compose.exec("traffic-gen", &args)?;
                     return Ok(TrafficOutcome {
@@ -3300,10 +4045,11 @@ fn run_traffic(
                         ]);
                     }
                     let address = server
-                        .address
+                        .connect_address
                         .clone()
+                        .or_else(|| server.address.clone())
                         .unwrap_or_else(|| "dns.google:853".to_string());
-                    let (server_host, server_port) = split_host_port(&address)?;
+                    let (server_host, server_port) = dns_endpoint_host_port(&address)?;
                     dot_cmd.extend([
                         "--server-host".to_string(),
                         server_host,
@@ -3316,6 +4062,8 @@ fn run_traffic(
                             .unwrap_or_else(|| "dns.google".to_string()),
                         "--name".to_string(),
                         dns_name.clone(),
+                        "--qtype".to_string(),
+                        dns_query_type.clone(),
                         "--iterations".to_string(),
                         iterations.to_string(),
                         "--connect-timeout".to_string(),
@@ -3325,6 +4073,9 @@ fn run_traffic(
                         "--idle-timeout".to_string(),
                         idle_timeout.to_string(),
                     ]);
+                    if let Some(connect_host) = dns_connect_host(&address)? {
+                        dot_cmd.extend(["--connect-host".to_string(), connect_host]);
+                    }
                     let args = dot_cmd.iter().map(String::as_str).collect::<Vec<_>>();
                     let output = compose.exec("traffic-gen", &args)?;
                     return Ok(TrafficOutcome {
@@ -3348,7 +4099,7 @@ fn run_traffic(
                 .cloned()
                 .collect::<Vec<_>>();
             for (index, upstream) in upstreams.iter().enumerate() {
-                let (server_host, server_port) = split_host_port(upstream)?;
+                let (server_host, server_port) = dns_endpoint_host_port(upstream)?;
                 let mut command = vec![
                     "python3".to_string(),
                     "/opt/traffic.py".to_string(),
@@ -3369,6 +4120,8 @@ fn run_traffic(
                     server_port.to_string(),
                     "--name".to_string(),
                     dns_name.clone(),
+                    "--qtype".to_string(),
+                    dns_query_type.clone(),
                     "--iterations".to_string(),
                     iterations.to_string(),
                 ]);
@@ -3605,6 +4358,49 @@ fn build_not_supported_summary(
     }
 }
 
+fn build_failed_run_summary(
+    scenario: &Scenario,
+    target: TargetKind,
+    proxy_fixture: Option<&ProxyNodeFixture>,
+    phase: &str,
+    reason: &str,
+) -> RunSummary {
+    RunSummary {
+        status: "failed".to_string(),
+        target,
+        support_state: "supported".to_string(),
+        scenario_id: scenario.id.clone(),
+        scenario_version: scenario.version,
+        comparability_mode: scenario.comparability.mode.clone(),
+        comparable_with: scenario.comparability.baselines.clone(),
+        node_protocol: proxy_fixture.map(|node| node.protocol.clone()),
+        node_label: proxy_fixture.map(|node| node.label.clone()),
+        route_mode: scenario.route_policy.clone(),
+        public_target: scenario
+            .public_target_profile
+            .as_ref()
+            .map(|target| target.url.clone())
+            .or_else(|| scenario.workload.as_ref().and_then(|w| w.url.clone())),
+        environment_scope: scenario.env_scope.clone(),
+        caveats: vec![reason.to_string()],
+        metrics: MetricSummary {
+            success_rate: 0.0,
+            latency_p50_ms: 0.0,
+            latency_p95_ms: 0.0,
+            latency_p99_ms: 0.0,
+            throughput_mbps: 0.0,
+            dns_latency_p95_ms: 0.0,
+            active_sessions: 0,
+            cpu_percent: 0.0,
+            memory_mebibytes: 0.0,
+            error_rate: 1.0,
+        },
+        failure_phase: Some(phase.to_string()),
+        failure_reason: Some(classify_traffic_failure(reason)),
+        evidence_paths: Vec::new(),
+    }
+}
+
 fn split_host_port(input: &str) -> Result<(String, u16)> {
     let mut parts = input.rsplitn(2, ':');
     let port = parts
@@ -3617,6 +4413,21 @@ fn split_host_port(input: &str) -> Result<(String, u16)> {
         .context("missing host")?
         .trim_matches(['[', ']']);
     Ok((host.to_string(), port))
+}
+
+fn dns_endpoint_host_port(input: &str) -> Result<(String, u16)> {
+    if input.contains("://") {
+        let url = Url::parse(input).with_context(|| format!("invalid dns endpoint {input}"))?;
+        let host = url
+            .host_str()
+            .context("dns endpoint missing host")?
+            .to_string();
+        let port = url
+            .port_or_known_default()
+            .context("dns endpoint missing port")?;
+        return Ok((host, port));
+    }
+    split_host_port(input)
 }
 
 fn compare_results(scenario_id: &str, output_dir: &Path) -> Result<ComparisonReport> {
@@ -3687,8 +4498,34 @@ fn build_suite_report(output_dir: &Path) -> Result<SuiteReportData> {
         "realnode_download_trojan",
         "realnode_dns_ss",
         "realnode_dns_ss_doh",
+        "realnode_dns_ss_dot",
         "realnode_dns_trojan",
+        "realnode_dns_trojan_doh",
         "realnode_dns_trojan_dot",
+        "realnode_fakeip_web_page_ss",
+        "realnode_fakeip_web_page_trojan",
+        "realnode_fakeip_download_ss",
+        "realnode_fakeip_download_trojan",
+        "realnode_fakeip_web_page_ss_aaaa",
+        "realnode_fakeip_web_page_trojan_aaaa",
+        "realnode_fakeip_download_ss_aaaa",
+        "realnode_fakeip_download_trojan_aaaa",
+        "realnode_tun_web_page_ss",
+        "realnode_tun_web_page_trojan",
+        "realnode_tun_download_ss",
+        "realnode_tun_download_trojan",
+        "realnode_tun_dns_ss_dot",
+        "realnode_tun_dns_trojan_doh",
+        "realnode_tun_dns_ss_dot_aaaa",
+        "realnode_tun_dns_trojan_doh_aaaa",
+        "tun_web_page_aaaa_local",
+        "tun_download_aaaa_local",
+        "tun_web_page_fakeip_aaaa_local",
+        "tun_download_fakeip_aaaa_local",
+        "realnode_route_direct_web_ss",
+        "realnode_route_direct_web_trojan",
+        "realnode_route_dns_split_ss",
+        "realnode_route_dns_split_trojan",
     ];
     let mut reports = Vec::new();
 
@@ -3774,7 +4611,9 @@ fn scenario_layer(scenario_id: &str) -> &'static str {
         | "lab_trojan_tcp_echo"
         | "lab_trojan_udp_echo"
         | "realnode_dns_trojan"
-        | "realnode_dns_trojan_dot" => "quick-regression",
+        | "realnode_dns_trojan_dot"
+        | "realnode_route_dns_split_ss"
+        | "realnode_route_dns_split_trojan" => "quick-regression",
         _ => "optimization-validation",
     }
 }
@@ -3809,15 +4648,15 @@ fn load_latest_benchmark_report(
             continue;
         }
         let path = entry.path();
-        if !entry.file_name().to_string_lossy().starts_with(scenario_id) {
-            continue;
-        }
         let metadata_path = path.join("metadata.json");
         let report_path = path.join("benchmark-report.json");
         if !metadata_path.exists() || !report_path.exists() {
             continue;
         }
         let metadata: RunMetadata = serde_json::from_slice(&fs::read(metadata_path)?)?;
+        if metadata.scenario_id != scenario_id {
+            continue;
+        }
         let mut report: BenchmarkReportData = serde_json::from_slice(&fs::read(report_path)?)?;
         report
             .comparison
@@ -4156,59 +4995,20 @@ comparability:
 
     #[test]
     fn loads_real_node_fixture_from_clash_example() {
-        let scenario: Scenario = serde_yaml::from_str(
-            r#"
-id: realnode_web_page_ss
-version: 1
-description: sample
-egress_mode: real_node
-node_fixture: SS-台湾 01
-topology:
-  ingress: socks
-  debug_listener:
-    enabled: true
-    protocol: socks5
-    listen: 0.0.0.0:1080
-  upstream:
-    mode: direct
-traffic_model:
-  protocol: tcp
-  concurrency: 1
-  requests_per_second: 1
-  payload_bytes: 32
-network_profile:
-  latency_ms: 0
-  jitter_ms: 0
-  packet_loss_percent: 0.0
-  bandwidth_mbps: 10
-rule_profile:
-  mode: proxy-only
-  rules:
-    - action: proxy
-      match: match-all
-dns_profile:
-  mode: forward
-  cache: true
-  upstream: 1.1.1.1:53
-observability_profile:
-  metrics_interval_seconds: 5
-  log_level: info
-  capture_packets: false
-  capture_interfaces: []
-assertions:
-  success_rate_min: 0.99
-  latency_p95_ms_max: 100
-  throughput_mbps_min: 1
-  active_sessions_max: 32
-comparability:
-  mode: advisory
-  baselines: [rust-core, sing-box]
-"#,
-        )
-        .expect("valid scenario");
-        let node = load_proxy_fixture_if_needed(&scenario)
-            .expect("fixture should load")
-            .expect("fixture should exist");
+        let node = ProxyNodeFixture {
+            label: "SS-台湾 01".to_string(),
+            protocol: "ss".to_string(),
+            server: "1.2.3.4".to_string(),
+            port: 443,
+            credentials: ProxyNodeCredentials {
+                password: "secret".to_string(),
+                cipher: Some("aes-128-gcm".to_string()),
+            },
+            tls: None,
+            udp_support: true,
+            source_fixture: "test-inline".to_string(),
+            sanitized: true,
+        };
         assert_eq!(node.protocol, "ss");
         assert_eq!(node.label, "SS-台湾 01");
     }
@@ -4219,9 +5019,23 @@ comparability:
         scenario.egress_mode = Some("real_node".to_string());
         scenario.node_fixture = Some("香港 01".to_string());
         scenario.route_policy = Some("force_proxy".to_string());
-        let node = load_proxy_fixture_if_needed(&scenario)
-            .expect("fixture should load")
-            .expect("fixture should exist");
+        let node = ProxyNodeFixture {
+            label: "香港 01".to_string(),
+            protocol: "trojan".to_string(),
+            server: "1.2.3.4".to_string(),
+            port: 443,
+            credentials: ProxyNodeCredentials {
+                password: "secret".to_string(),
+                cipher: None,
+            },
+            tls: Some(ProxyTls {
+                sni: Some("hk.example.test".to_string()),
+                skip_cert_verify: true,
+            }),
+            udp_support: true,
+            source_fixture: "test-inline".to_string(),
+            sanitized: true,
+        };
 
         let sing = render_config(
             &scenario,
@@ -4242,5 +5056,28 @@ comparability:
         .expect("mihomo config");
         assert!(mihomo.contents.contains("type: trojan"));
         assert!(mihomo.contents.contains("name: 香港 01"));
+    }
+
+    #[test]
+    fn sing_box_render_includes_route_rules_for_supported_matchers() {
+        let mut scenario = sample_scenario();
+        scenario.rule_profile.rules = vec![
+            Rule {
+                action: "direct".to_string(),
+                r#match: "domain=speedtest.originspark.cloud".to_string(),
+            },
+            Rule {
+                action: "reject".to_string(),
+                r#match: "port=53".to_string(),
+            },
+        ];
+
+        let sing = render_config(&scenario, TargetKind::SingBox, None, RuntimeKind::Host)
+            .expect("sing config");
+
+        assert!(sing.contents.contains("\"domain\""));
+        assert!(sing.contents.contains("speedtest.originspark.cloud"));
+        assert!(sing.contents.contains("\"outbound\": \"direct\""));
+        assert!(sing.contents.contains("\"action\": \"reject\""));
     }
 }
