@@ -1,4 +1,5 @@
 /target
+.cargo-local/
 /results/*
 !/results/.gitkeep
 .DS_Store
@@ -18,4 +19,16 @@ tmp/
 *.profraw
 *.profdata
 deploy/compose/targets/www/downloads/*.bin
-ios
+/ios/*
+!/ios/Xun/
+!/ios/Xun/**
+!/ios/XunKernelPackage/
+!/ios/XunKernelPackage/**
+/ios/Xun/.git.standalone-backup/
+/ios/Xun/**/.DS_Store
+/ios/Xun/**/*.xcworkspace/xcuserdata/
+/ios/Xun/**/*.xcodeproj/xcuserdata/
+/ios/XunKernelPackage/.build/
+/ios/XunKernelPackage/.swiftpm/
+/ios/XunKernelPackage/artifacts/apple/XunKernelFFI.xcframework/**/*.a
+.build

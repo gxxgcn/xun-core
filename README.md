@@ -40,6 +40,8 @@ The current default workflow is `macOS host-first`:
   Generated run bundles and suite reports.
 - `docs/`
   Configuration references and supporting examples.
+  Recommended target architecture:
+  [final-kernel-architecture.md](/Users/aidan/dev/app/next-core/docs/final-kernel-architecture.md)
 
 ## Runtime Requirements
 

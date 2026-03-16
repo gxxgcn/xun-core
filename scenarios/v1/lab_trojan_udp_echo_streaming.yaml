@@ -1,0 +1,64 @@
+id: lab_trojan_udp_echo_streaming
+version: 1
+description: Exercise local Trojan UDP relay with a higher-rate streaming-style echo workload to observe UDP associate reuse and transport pool behavior.
+execution:
+  mode: both
+  platform_targets: [linux-docker, macos-host]
+egress_mode: lab_node
+route_policy: force_proxy
+env_scope: ci
+lab_node:
+  label: Lab Trojan
+  protocol: trojan
+  server: lab-trojan-node
+  port: 8443
+  password: lab-password
+  sni: lab-trojan.local
+  skip_cert_verify: true
+  udp_support: true
+workload:
+  kind: udp
+  target_host: target-udp-echo
+  target_port: 9002
+  payload: lab-trojan-udp-streaming
+topology:
+  ingress: socks
+  debug_listener:
+    enabled: true
+    protocol: socks5
+    listen: 0.0.0.0:1080
+  upstream:
+    mode: direct
+traffic_model:
+  protocol: udp
+  concurrency: 16
+  requests_per_second: 128
+  payload_bytes: 1200
+  duration_seconds: 30
+network_profile:
+  latency_ms: 8
+  jitter_ms: 2
+  packet_loss_percent: 0.0
+  bandwidth_mbps: 100
+rule_profile:
+  mode: force-proxy
+  rules:
+    - action: proxy
+      match: protocol=udp
+dns_profile:
+  mode: direct_udp
+  cache: false
+  upstream: target-dns:53
+observability_profile:
+  metrics_interval_seconds: 5
+  log_level: info
+  capture_packets: true
+  capture_interfaces: [eth0]
+assertions:
+  success_rate_min: 0.99
+  latency_p95_ms_max: 1200
+  throughput_mbps_min: 5
+  active_sessions_max: 64
+comparability:
+  mode: strict
+  baselines: [rust-core, sing-box]

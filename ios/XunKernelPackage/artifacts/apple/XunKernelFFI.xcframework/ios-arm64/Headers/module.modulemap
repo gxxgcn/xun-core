@@ -1,0 +1,4 @@
+module XunKernelFFI {
+    header "XunKernelFFI.h"
+    export *
+}

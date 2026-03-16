@@ -1,34 +1,44 @@
+mod dns_executor;
+mod protocol_executor;
+mod runtime;
+mod substrate;
+
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Once};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
 use chrono::{DateTime, Utc};
 use core_observability::MetricsBundle;
 use core_pipeline::PipelineStage;
-use core_session::{SessionRegistry, SessionState, TerminationReason};
+use core_session::{RouteLabels, SessionMeta, SessionRegistry, SessionState, TerminationReason};
 use hickory_proto::op::Message;
 use hickory_proto::rr::RecordType;
 use hickory_resolver::system_conf::read_system_conf;
+use moka::sync::Cache;
+use parking_lot::Mutex;
 use rustls::client::WebPkiServerVerifier;
+use rustls::crypto::ring;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha224};
-use shadowsocks::config::{ServerAddr as ShadowsocksServerAddr, ServerType};
-use shadowsocks::context::Context as ShadowsocksContext;
+use shadowsocks::config::ServerAddr as ShadowsocksServerAddr;
 use shadowsocks::crypto::CipherKind;
 use shadowsocks::net::UdpSocket as ShadowsocksUdpSocket;
 use shadowsocks::relay::socks5::Address as ShadowsocksAddress;
 use shadowsocks::relay::udprelay::ProxySocket as ShadowsocksProxySocket;
-use shadowsocks::{ProxyClientStream, ServerConfig as ShadowsocksServerConfig};
+use shadowsocks::ServerConfig as ShadowsocksServerConfig;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, copy_bidirectional};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio_rustls::TlsConnector;
 use tracing::{info, warn};
 use uuid::Uuid;
+
+pub use dns_executor::{handle_dns_request, process_dns_packet};
+pub use runtime::{handle_packet_connection, handle_socks_connection};
+pub use substrate::RuntimeSubstrate;
 
 pub trait ProxyStream: AsyncRead + AsyncWrite + Unpin + Send {}
 
@@ -36,30 +46,65 @@ impl<T> ProxyStream for T where T: AsyncRead + AsyncWrite + Unpin + Send {}
 
 pub type BoxedProxyStream = Box<dyn ProxyStream>;
 
+static RUSTLS_PROVIDER_INIT: Once = Once::new();
+
 pub struct TrojanUdpTransport {
     stream: BoxedProxyStream,
     password_hash: String,
     header_written: bool,
 }
 
+pub struct DirectUdpTransport {
+    socket: UdpSocket,
+    resolved_targets: HashMap<String, SocketAddr>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResourceEvent {
+    pub resource: &'static str,
+    pub event: &'static str,
+}
+
 pub enum UdpUpstreamTransport {
-    Direct(UdpSocket),
+    Direct(DirectUdpTransport),
     Shadowsocks(ShadowsocksProxySocket<ShadowsocksUdpSocket>),
     Trojan(TrojanUdpTransport),
 }
 
 impl UdpUpstreamTransport {
     pub async fn send_to(&mut self, destination: &Destination, payload: &[u8]) -> Result<()> {
+        self.send_to_tracked(destination, payload).await.map(|_| ())
+    }
+
+    pub async fn send_to_tracked(
+        &mut self,
+        destination: &Destination,
+        payload: &[u8],
+    ) -> Result<Option<ResourceEvent>> {
         match self {
-            Self::Direct(socket) => {
-                let target_addr = resolve_destination(destination).await?;
-                socket.send_to(payload, target_addr).await?;
-                Ok(())
+            Self::Direct(transport) => {
+                let cache_key = format!("{}:{}", destination.host, destination.port);
+                let (target_addr, event) = match transport.resolved_targets.get(&cache_key).copied() {
+                    Some(addr) => (addr, Some(ResourceEvent {
+                        resource: "direct_resolver_cache",
+                        event: "hit",
+                    })),
+                    None => {
+                        let addr = resolve_destination(destination).await?;
+                        transport.resolved_targets.insert(cache_key, addr);
+                        (addr, Some(ResourceEvent {
+                            resource: "direct_resolver_cache",
+                            event: "miss",
+                        }))
+                    }
+                };
+                transport.socket.send_to(payload, target_addr).await?;
+                Ok(event)
             }
             Self::Shadowsocks(socket) => {
                 let upstream_addr = destination_to_shadowsocks_address(destination);
                 socket.send(&upstream_addr, payload).await?;
-                Ok(())
+                Ok(None)
             }
             Self::Trojan(transport) => {
                 let destination = normalize_trojan_destination(destination).await?;
@@ -76,15 +121,15 @@ impl UdpUpstreamTransport {
                     transport.stream.write_all(&frame).await?;
                 }
                 transport.stream.flush().await?;
-                Ok(())
+                Ok(None)
             }
         }
     }
 
     pub async fn recv_from(&mut self, buffer: &mut [u8]) -> Result<(usize, Destination)> {
         match self {
-            Self::Direct(socket) => {
-                let (size, src) = socket.recv_from(buffer).await?;
+            Self::Direct(transport) => {
+                let (size, src) = transport.socket.recv_from(buffer).await?;
                 Ok((
                     size,
                     Destination {
@@ -289,10 +334,170 @@ pub struct RouteRule {
     pub r#match: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpstreamMode {
+    Direct,
+    Socks5,
+    HttpConnect,
+    Trojan,
+    Shadowsocks,
+    Reject,
+}
+
+impl UpstreamMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Direct => "direct",
+            Self::Socks5 => "socks5",
+            Self::HttpConnect => "http_connect",
+            Self::Trojan => "trojan",
+            Self::Shadowsocks => "ss",
+            Self::Reject => "reject",
+        }
+    }
+}
+
+impl TryFrom<&str> for UpstreamMode {
+    type Error = anyhow::Error;
+
+    fn try_from(value: &str) -> Result<Self> {
+        match value {
+            "direct" => Ok(Self::Direct),
+            "socks5" => Ok(Self::Socks5),
+            "http_connect" => Ok(Self::HttpConnect),
+            "trojan" => Ok(Self::Trojan),
+            "ss" => Ok(Self::Shadowsocks),
+            "reject" => Ok(Self::Reject),
+            other => bail!("unsupported upstream mode {other}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouteAction {
+    Direct,
+    Reject,
+    Proxy,
+}
+
+impl RouteAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Direct => "direct",
+            Self::Reject => "reject",
+            Self::Proxy => "proxy",
+        }
+    }
+}
+
+impl From<&str> for RouteAction {
+    fn from(value: &str) -> Self {
+        match value {
+            "direct" => Self::Direct,
+            "reject" => Self::Reject,
+            _ => Self::Proxy,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DnsStrategy {
+    SystemFirst,
+    ProxyFirst,
+    FixedFirst,
+}
+
+impl DnsStrategy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SystemFirst => "system_first",
+            Self::ProxyFirst => "proxy_first",
+            Self::FixedFirst => "fixed_first",
+        }
+    }
+}
+
+impl TryFrom<&str> for DnsStrategy {
+    type Error = anyhow::Error;
+
+    fn try_from(value: &str) -> Result<Self> {
+        match value {
+            "system_first" => Ok(Self::SystemFirst),
+            "proxy_first" => Ok(Self::ProxyFirst),
+            "fixed_first" => Ok(Self::FixedFirst),
+            other => bail!("unsupported dns strategy {other}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DnsServerKind {
+    System,
+    Udp,
+    Tcp,
+    Dot,
+    Doh,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DetourMode {
+    Direct,
+    Proxy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IngressProtocol {
+    Tcp,
+    Udp,
+    Dns,
+}
+
+impl IngressProtocol {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Tcp => "tcp",
+            Self::Udp => "udp",
+            Self::Dns => "dns",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct NormalizedConfig {
+    pub upstream_mode: UpstreamMode,
+    pub dns_strategy: DnsStrategy,
+    pub compiled_routes: Vec<CompiledRouteRule>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CompiledRouteRule {
+    action: RouteAction,
+    matcher: CompiledRouteMatcher,
+}
+
+#[derive(Debug, Clone)]
+enum CompiledRouteMatcher {
+    MatchAll,
+    Predicates(Vec<RoutePredicate>),
+    Legacy(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RoutePredicate {
+    MatchAll,
+    Protocol(String),
+    Domain(String),
+    DomainSuffix(String),
+    DomainKeyword(String),
+    Port(u16),
+    PortRange(u16, u16),
+    Ip(String),
+    IpCidr(String),
+}
+
 #[derive(Debug, Clone)]
 pub struct ResolvedRoute {
-    pub route_decision: String,
-    pub upstream_mode: String,
+    pub route_labels: RouteLabels,
     pub upstream: UpstreamConfig,
 }
 
@@ -379,24 +584,26 @@ pub struct SessionContext {
     pub session_id: Uuid,
     pub ingress: IngressKind,
     pub protocol: String,
-    pub target: String,
-    pub route_decision: String,
-    pub upstream_mode: String,
+    pub client_peer: String,
+    pub requested_target: String,
+    pub effective_target: String,
+    pub route_labels: RouteLabels,
     pub started_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone)]
 pub struct CachedDnsResponse {
     pub response: Vec<u8>,
-    pub expires_at: Instant,
+    pub ttl: Duration,
 }
 
 #[derive(Clone)]
 pub struct EngineState {
     pub config: CoreConfig,
+    pub normalized: Arc<NormalizedConfig>,
     pub metrics: Arc<MetricsBundle>,
+    pub runtime: Arc<RuntimeSubstrate>,
     pub sessions: Arc<Mutex<SessionRegistry>>,
-    pub dns_cache: Arc<Mutex<HashMap<String, CachedDnsResponse>>>,
     fake_ip_state: Arc<Mutex<FakeIpState>>,
 }
 
@@ -442,12 +649,17 @@ impl EngineState {
                 "TUN mode requested; interface management is scaffolded but packet forwarding is not enabled yet"
             );
         }
+        let normalized = Arc::new(
+            NormalizedConfig::try_from(&config)
+                .expect("core config validation should succeed before engine starts"),
+        );
         let fake_ip_state = FakeIpState::from_config(&config.dns.fake_ip);
         Self {
             config,
+            normalized,
             metrics,
+            runtime: Arc::new(RuntimeSubstrate::new()),
             sessions: Arc::new(Mutex::new(SessionRegistry::default())),
-            dns_cache: Arc::new(Mutex::new(HashMap::new())),
             fake_ip_state: Arc::new(Mutex::new(fake_ip_state)),
         }
     }
@@ -469,70 +681,54 @@ impl EngineState {
         })
     }
 
-    pub fn begin_session(
-        &self,
-        ingress: IngressKind,
-        protocol: &str,
-        target: String,
-        route_decision: &str,
-        upstream_mode: &str,
-    ) -> SessionContext {
+    pub fn begin_session(&self, ingress: IngressKind, meta: SessionMeta) -> SessionContext {
         let session_id = {
-            let mut registry = self.sessions.lock().expect("session registry lock");
-            let id = registry.start_session(
-                protocol,
-                target.clone(),
-                route_decision.to_string(),
-                upstream_mode.to_string(),
-            );
+            let mut registry = self.sessions.lock();
+            let id = registry.start_session(meta.clone());
             registry.set_state(id, SessionState::Classified);
-            self.metrics
-                .record_session_started(route_decision, upstream_mode);
-            self.metrics
-                .set_active_sessions(registry.snapshot().active_sessions);
+            self.metrics.record_session_started(&meta);
+            self.metrics.set_active_sessions(registry.snapshot().active_sessions);
             id
         };
         SessionContext {
             session_id,
             ingress,
-            protocol: protocol.to_string(),
-            target,
-            route_decision: route_decision.to_string(),
-            upstream_mode: upstream_mode.to_string(),
+            protocol: meta.protocol,
+            client_peer: meta.client_peer,
+            requested_target: meta.requested_target,
+            effective_target: meta.effective_target,
+            route_labels: meta.route_labels,
             started_at: Utc::now(),
         }
     }
 
     pub fn close_session(&self, session_id: Uuid, reason: TerminationReason) {
-        let mut registry = self.sessions.lock().expect("session registry lock");
+        let mut registry = self.sessions.lock();
         let labels = registry
             .labels_for(session_id)
-            .unwrap_or_else(|| ("unknown".to_string(), "unknown".to_string()));
+            .unwrap_or_else(|| RouteLabels::new("unknown", "unknown"));
         registry.set_state(session_id, SessionState::Closed);
         registry.finish_session(session_id);
-        self.metrics
-            .record_session_closed(reason, &labels.0, &labels.1);
-        self.metrics
-            .set_active_sessions(registry.snapshot().active_sessions);
+        self.metrics.record_session_closed(reason, &labels);
+        self.metrics.set_active_sessions(registry.snapshot().active_sessions);
     }
 
     pub fn resolve_route(&self, destination: &Destination, protocol: &str) -> ResolvedRoute {
         let destination = self.restore_fake_ip_destination(destination);
-        for rule in &self.config.routes {
-            if route_rule_matches(rule, &destination, protocol) {
-                return resolved_route_for_rule(&self.config.upstream, rule);
+        for rule in &self.normalized.compiled_routes {
+            if compiled_route_rule_matches(rule, &destination, protocol) {
+                return resolved_route_for_action(&self.config.upstream, rule.action);
             }
         }
         ResolvedRoute {
-            route_decision: "proxy".to_string(),
-            upstream_mode: self.config.upstream.mode.clone(),
+            route_labels: RouteLabels::new("proxy", self.normalized.upstream_mode.as_str()),
             upstream: self.config.upstream.clone(),
         }
     }
 
     pub fn restore_fake_ip_destination(&self, destination: &Destination) -> Destination {
         let host = {
-            let mut state = self.fake_ip_state.lock().expect("fake ip state lock");
+            let mut state = self.fake_ip_state.lock();
             destination
                 .host
                 .parse::<Ipv4Addr>()
@@ -575,7 +771,7 @@ impl EngineState {
         ttl_seconds: Option<u64>,
     ) -> Option<Ipv4Addr> {
         let normalized = normalize_fake_ip_domain(domain)?;
-        let mut state = self.fake_ip_state.lock().expect("fake ip state lock");
+        let mut state = self.fake_ip_state.lock();
         state.lookup_or_allocate_v4(&normalized, ttl_seconds)
     }
 
@@ -589,7 +785,7 @@ impl EngineState {
         ttl_seconds: Option<u64>,
     ) -> Option<Ipv6Addr> {
         let normalized = normalize_fake_ip_domain(domain)?;
-        let mut state = self.fake_ip_state.lock().expect("fake ip state lock");
+        let mut state = self.fake_ip_state.lock();
         state.lookup_or_allocate_v6(&normalized, ttl_seconds)
     }
 }
@@ -820,18 +1016,128 @@ impl FakeIpPoolV6 {
     }
 }
 
-fn route_rule_matches(rule: &RouteRule, destination: &Destination, protocol: &str) -> bool {
-    let matcher = rule.r#match.trim();
-    if matcher.eq_ignore_ascii_case("match-all") || matcher.eq_ignore_ascii_case("match") {
-        return true;
+impl TryFrom<&CoreConfig> for NormalizedConfig {
+    type Error = anyhow::Error;
+
+    fn try_from(config: &CoreConfig) -> Result<Self> {
+        validate_upstream_config(&config.upstream)?;
+        validate_dns_config(&config.dns)?;
+        Ok(Self {
+            upstream_mode: UpstreamMode::try_from(config.upstream.mode.as_str())?,
+            dns_strategy: DnsStrategy::try_from(config.dns.strategy.as_str())?,
+            compiled_routes: config
+                .routes
+                .iter()
+                .map(CompiledRouteRule::try_from)
+                .collect::<Result<Vec<_>>>()?,
+        })
     }
-    parse_route_predicates(matcher)
-        .map(|predicates| {
+}
+
+impl TryFrom<&RouteRule> for CompiledRouteRule {
+    type Error = anyhow::Error;
+
+    fn try_from(rule: &RouteRule) -> Result<Self> {
+        Ok(Self {
+            action: RouteAction::from(rule.action.as_str()),
+            matcher: compile_route_matcher(&rule.r#match)?,
+        })
+    }
+}
+
+fn validate_upstream_config(upstream: &UpstreamConfig) -> Result<()> {
+    match UpstreamMode::try_from(upstream.mode.as_str())? {
+        UpstreamMode::Direct | UpstreamMode::Reject => Ok(()),
+        UpstreamMode::Socks5 | UpstreamMode::HttpConnect => {
+            if upstream.address.is_none() {
+                bail!("{} upstream requires address", upstream.mode);
+            }
+            Ok(())
+        }
+        UpstreamMode::Trojan => {
+            let node = upstream
+                .node
+                .as_ref()
+                .ok_or_else(|| anyhow!("trojan upstream requires node config"))?;
+            if node.sni.as_deref().unwrap_or(&node.server).is_empty() {
+                bail!("trojan upstream requires server or sni");
+            }
+            Ok(())
+        }
+        UpstreamMode::Shadowsocks => {
+            let node = upstream
+                .node
+                .as_ref()
+                .ok_or_else(|| anyhow!("ss upstream requires node config"))?;
+            if node.cipher.is_none() {
+                bail!("ss upstream requires cipher");
+            }
+            Ok(())
+        }
+    }
+}
+
+fn validate_dns_config(config: &DnsConfig) -> Result<()> {
+    let _ = DnsStrategy::try_from(config.strategy.as_str())?;
+    if !config.servers.is_empty() {
+        for server in &config.servers {
+            let kind = if server.kind.is_empty() {
+                dns_server_kind_from_value(server.address.as_deref().unwrap_or("udp"))
+            } else {
+                server.kind.clone()
+            };
+            match kind.as_str() {
+                "system" => {}
+                "udp" | "tcp" => {
+                    if server.address.is_none() {
+                        bail!("dns server {} requires address", server.tag);
+                    }
+                }
+                "dot" | "doh" => {
+                    let address = server.address.as_deref().ok_or_else(|| {
+                        anyhow!("dns server {} requires address", server.tag)
+                    })?;
+                    if kind == "doh" {
+                        reqwest::Url::parse(address)
+                            .map_err(|err| anyhow!("invalid doh url for {}: {err}", server.tag))?;
+                    }
+                }
+                other => bail!("unsupported dns server type {other}"),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn dns_server_kind_from_value(value: &str) -> String {
+    let lower = value.to_ascii_lowercase();
+    if lower == "system" {
+        "system".to_string()
+    } else if lower.starts_with("https://") {
+        "doh".to_string()
+    } else if lower.starts_with("tls://") {
+        "dot".to_string()
+    } else if lower.starts_with("tcp://") {
+        "tcp".to_string()
+    } else {
+        "udp".to_string()
+    }
+}
+
+fn compile_route_matcher(matcher: &str) -> Result<CompiledRouteMatcher> {
+    let matcher = matcher.trim();
+    if matcher.eq_ignore_ascii_case("match-all") || matcher.eq_ignore_ascii_case("match") {
+        return Ok(CompiledRouteMatcher::MatchAll);
+    }
+    if let Some(predicates) = parse_route_predicates(matcher) {
+        return Ok(CompiledRouteMatcher::Predicates(
             predicates
                 .iter()
-                .all(|predicate| route_predicate_matches(predicate, destination, protocol))
-        })
-        .unwrap_or_else(|| route_legacy_matcher_matches(matcher, destination, protocol))
+                .map(|predicate| compile_route_predicate(predicate))
+                .collect::<Result<Vec<_>>>()?,
+        ));
+    }
+    Ok(CompiledRouteMatcher::Legacy(matcher.to_string()))
 }
 
 fn parse_route_predicates(matcher: &str) -> Option<Vec<String>> {
@@ -847,39 +1153,77 @@ fn parse_route_predicates(matcher: &str) -> Option<Vec<String>> {
         .then_some(predicates)
 }
 
-fn route_predicate_matches(predicate: &str, destination: &Destination, protocol: &str) -> bool {
+fn compile_route_predicate(predicate: &str) -> Result<RoutePredicate> {
     let Some((key, raw_value)) = predicate.split_once('=') else {
-        return false;
+        bail!("invalid route predicate {predicate}");
     };
     let key = key.trim().to_ascii_lowercase();
-    let value = raw_value.trim();
+    let value = raw_value.trim().to_string();
     match key.as_str() {
-        "match" => value.eq_ignore_ascii_case("all"),
-        "protocol" | "network" => protocol.eq_ignore_ascii_case(value),
-        "domain" => destination.host.eq_ignore_ascii_case(value),
-        "domain_suffix" => destination
-            .host
-            .to_ascii_lowercase()
-            .ends_with(&value.to_ascii_lowercase()),
-        "domain_keyword" => destination
-            .host
-            .to_ascii_lowercase()
-            .contains(&value.to_ascii_lowercase()),
-        "port" => value.parse::<u16>().ok() == Some(destination.port),
-        "port_range" => match value.split_once('-') {
-            Some((start, end)) => match (start.parse::<u16>(), end.parse::<u16>()) {
-                (Ok(start), Ok(end)) => (start..=end).contains(&destination.port),
-                _ => false,
-            },
-            None => false,
-        },
-        "ip" => destination.host == value,
-        "ip_cidr" => destination
+        "match" if value.eq_ignore_ascii_case("all") => Ok(RoutePredicate::MatchAll),
+        "protocol" | "network" => Ok(RoutePredicate::Protocol(value)),
+        "domain" => Ok(RoutePredicate::Domain(value)),
+        "domain_suffix" => Ok(RoutePredicate::DomainSuffix(value.to_ascii_lowercase())),
+        "domain_keyword" => Ok(RoutePredicate::DomainKeyword(value.to_ascii_lowercase())),
+        "port" => Ok(RoutePredicate::Port(
+            value.parse::<u16>().map_err(|_| anyhow!("invalid route port {value}"))?,
+        )),
+        "port_range" => {
+            let Some((start, end)) = value.split_once('-') else {
+                bail!("invalid route port_range {value}");
+            };
+            Ok(RoutePredicate::PortRange(
+                start.parse::<u16>()
+                    .map_err(|_| anyhow!("invalid port range start {start}"))?,
+                end.parse::<u16>()
+                    .map_err(|_| anyhow!("invalid port range end {end}"))?,
+            ))
+        }
+        "ip" => Ok(RoutePredicate::Ip(value)),
+        "ip_cidr" => Ok(RoutePredicate::IpCidr(value)),
+        _ => bail!("unsupported route predicate key {key}"),
+    }
+}
+
+fn compiled_route_rule_matches(
+    rule: &CompiledRouteRule,
+    destination: &Destination,
+    protocol: &str,
+) -> bool {
+    match &rule.matcher {
+        CompiledRouteMatcher::MatchAll => true,
+        CompiledRouteMatcher::Predicates(predicates) => predicates
+            .iter()
+            .all(|predicate| compiled_route_predicate_matches(predicate, destination, protocol)),
+        CompiledRouteMatcher::Legacy(matcher) => {
+            route_legacy_matcher_matches(matcher, destination, protocol)
+        }
+    }
+}
+
+fn compiled_route_predicate_matches(
+    predicate: &RoutePredicate,
+    destination: &Destination,
+    protocol: &str,
+) -> bool {
+    match predicate {
+        RoutePredicate::MatchAll => true,
+        RoutePredicate::Protocol(expected) => protocol.eq_ignore_ascii_case(expected),
+        RoutePredicate::Domain(expected) => destination.host.eq_ignore_ascii_case(expected),
+        RoutePredicate::DomainSuffix(expected) => {
+            destination.host.to_ascii_lowercase().ends_with(expected)
+        }
+        RoutePredicate::DomainKeyword(expected) => {
+            destination.host.to_ascii_lowercase().contains(expected)
+        }
+        RoutePredicate::Port(expected) => destination.port == *expected,
+        RoutePredicate::PortRange(start, end) => (*start..=*end).contains(&destination.port),
+        RoutePredicate::Ip(expected) => destination.host == *expected,
+        RoutePredicate::IpCidr(cidr) => destination
             .host
             .parse::<IpAddr>()
             .ok()
-            .is_some_and(|ip| ip_in_cidr(ip, value)),
-        _ => false,
+            .is_some_and(|ip| ip_in_cidr(ip, cidr)),
     }
 }
 
@@ -957,29 +1301,26 @@ fn normalize_fake_ip_domain(domain: &str) -> Option<String> {
     .then_some(normalized)
 }
 
-fn resolved_route_for_rule(upstream: &UpstreamConfig, rule: &RouteRule) -> ResolvedRoute {
-    match rule.action.as_str() {
-        "direct" => ResolvedRoute {
-            route_decision: "direct".to_string(),
-            upstream_mode: "direct".to_string(),
+fn resolved_route_for_action(upstream: &UpstreamConfig, action: RouteAction) -> ResolvedRoute {
+    match action {
+        RouteAction::Direct => ResolvedRoute {
+            route_labels: RouteLabels::new("direct", "direct"),
             upstream: UpstreamConfig {
                 mode: "direct".to_string(),
                 address: None,
                 node: None,
             },
         },
-        "reject" => ResolvedRoute {
-            route_decision: "reject".to_string(),
-            upstream_mode: "reject".to_string(),
+        RouteAction::Reject => ResolvedRoute {
+            route_labels: RouteLabels::new("reject", "reject"),
             upstream: UpstreamConfig {
                 mode: "reject".to_string(),
                 address: None,
                 node: None,
             },
         },
-        _ => ResolvedRoute {
-            route_decision: "proxy".to_string(),
-            upstream_mode: upstream.mode.clone(),
+        RouteAction::Proxy => ResolvedRoute {
+            route_labels: RouteLabels::new("proxy", upstream.mode.clone()),
             upstream: upstream.clone(),
         },
     }
@@ -1093,120 +1434,32 @@ pub async fn connect_via_upstream(
     upstream: &UpstreamConfig,
     destination: &Destination,
 ) -> Result<BoxedProxyStream> {
-    match upstream.mode.as_str() {
-        "direct" => TcpStream::connect(format_socket_target(&destination.host, destination.port))
-            .await
-            .map(|stream| Box::new(stream) as BoxedProxyStream)
-            .map_err(Into::into),
-        "socks5" => {
-            let upstream_addr = upstream
-                .address
-                .as_ref()
-                .ok_or_else(|| anyhow!("socks5 upstream requires address"))?;
-            let mut stream = TcpStream::connect(upstream_addr).await?;
-            stream.write_all(&[5, 1, 0]).await?;
-            let mut auth = [0u8; 2];
-            stream.read_exact(&mut auth).await?;
-            if auth != [5, 0] {
-                bail!("upstream socks5 auth negotiation failed");
-            }
-            let host = destination.host.as_bytes();
-            let mut request = vec![5, 1, 0, 3, host.len() as u8];
-            request.extend_from_slice(host);
-            request.extend_from_slice(&destination.port.to_be_bytes());
-            stream.write_all(&request).await?;
-            let mut header = [0u8; 4];
-            stream.read_exact(&mut header).await?;
-            if header[1] != 0 {
-                bail!("upstream socks5 connect failed with code {}", header[1]);
-            }
-            consume_socks_bound_addr(&mut stream, header[3]).await?;
-            Ok(Box::new(stream))
-        }
-        "http_connect" => {
-            let upstream_addr = upstream
-                .address
-                .as_ref()
-                .ok_or_else(|| anyhow!("http_connect upstream requires address"))?;
-            let mut stream = TcpStream::connect(upstream_addr).await?;
-            let request = format!(
-                "CONNECT {}:{} HTTP/1.1\r\nHost: {}:{}\r\n\r\n",
-                destination.host, destination.port, destination.host, destination.port
-            );
-            stream.write_all(request.as_bytes()).await?;
-            let mut response = Vec::new();
-            let mut buf = [0u8; 1024];
-            loop {
-                let read = stream.read(&mut buf).await?;
-                if read == 0 {
-                    break;
-                }
-                response.extend_from_slice(&buf[..read]);
-                if response.windows(4).any(|window| window == b"\r\n\r\n") {
-                    break;
-                }
-            }
-            let response = String::from_utf8_lossy(&response);
-            if !response.starts_with("HTTP/1.1 200") && !response.starts_with("HTTP/1.0 200") {
-                bail!(
-                    "http connect failed: {}",
-                    response.lines().next().unwrap_or("unknown")
-                );
-            }
-            Ok(Box::new(stream))
-        }
-        "trojan" => {
-            let node = upstream
-                .node
-                .as_ref()
-                .ok_or_else(|| anyhow!("trojan upstream requires node config"))?;
-            connect_via_trojan(node, destination).await
-        }
-        "ss" => {
-            let node = upstream
-                .node
-                .as_ref()
-                .ok_or_else(|| anyhow!("ss upstream requires node config"))?;
-            connect_via_shadowsocks(node, destination).await
-        }
-        other => bail!("unsupported upstream mode {}", other),
-    }
+    let runtime = RuntimeSubstrate::new();
+    connect_via_upstream_with_runtime(&runtime, upstream, destination).await
+}
+
+pub async fn connect_via_upstream_with_runtime(
+    runtime: &RuntimeSubstrate,
+    upstream: &UpstreamConfig,
+    destination: &Destination,
+) -> Result<BoxedProxyStream> {
+    protocol_executor::connect_tcp_via_upstream(runtime, upstream, destination).await
 }
 
 pub async fn connect_udp_via_upstream(
     upstream: &UpstreamConfig,
     destination: Option<&Destination>,
 ) -> Result<UdpUpstreamTransport> {
-    match upstream.mode.as_str() {
-        "direct" => Ok(UdpUpstreamTransport::Direct(
-            UdpSocket::bind("0.0.0.0:0").await?,
-        )),
-        "ss" => {
-            let node = upstream
-                .node
-                .as_ref()
-                .ok_or_else(|| anyhow!("ss udp upstream requires node config"))?;
-            let method = parse_shadowsocks_cipher(node)?;
-            let server = build_shadowsocks_server_config(node, method)?;
-            let socket = ShadowsocksProxySocket::<ShadowsocksUdpSocket>::connect(
-                ShadowsocksContext::new_shared(ServerType::Local),
-                &server,
-            )
-            .await?;
-            Ok(UdpUpstreamTransport::Shadowsocks(socket))
-        }
-        "trojan" => {
-            let node = upstream
-                .node
-                .as_ref()
-                .ok_or_else(|| anyhow!("trojan udp upstream requires node config"))?;
-            let _destination =
-                destination.ok_or_else(|| anyhow!("trojan udp upstream requires destination"))?;
-            let transport = connect_via_trojan_udp_associate(node).await?;
-            Ok(UdpUpstreamTransport::Trojan(transport))
-        }
-        other => bail!("unsupported udp upstream mode {}", other),
-    }
+    let runtime = RuntimeSubstrate::new();
+    connect_udp_via_upstream_with_runtime(&runtime, upstream, destination).await
+}
+
+pub async fn connect_udp_via_upstream_with_runtime(
+    runtime: &RuntimeSubstrate,
+    upstream: &UpstreamConfig,
+    destination: Option<&Destination>,
+) -> Result<UdpUpstreamTransport> {
+    protocol_executor::connect_udp_via_upstream(runtime, upstream, destination).await
 }
 
 pub fn parse_destination(input: &str) -> Result<Destination> {
@@ -1225,63 +1478,11 @@ pub fn parse_destination(input: &str) -> Result<Destination> {
     })
 }
 
-async fn connect_via_trojan(
-    node: &ProxyNodeConfig,
-    destination: &Destination,
-) -> Result<BoxedProxyStream> {
-    let tcp = TcpStream::connect(format_socket_target(&node.server, node.port)).await?;
-    let connector = build_tls_connector(node)?;
-    let server_name = ServerName::try_from(
-        node.sni
-            .as_deref()
-            .unwrap_or(node.server.as_str())
-            .to_string(),
-    )
-    .map_err(|_| anyhow!("invalid trojan server name"))?;
-    let mut stream = connector.connect(server_name, tcp).await?;
-    let password_hash = hex::encode(Sha224::digest(node.password.as_bytes()));
-    let request = build_trojan_request(&password_hash, 0x01, destination);
-    stream.write_all(&request).await?;
-    Ok(Box::new(stream))
-}
-
-pub async fn connect_via_trojan_udp_associate(
-    node: &ProxyNodeConfig,
-) -> Result<TrojanUdpTransport> {
-    let tcp = TcpStream::connect(format_socket_target(&node.server, node.port)).await?;
-    let connector = build_tls_connector(node)?;
-    let server_name = ServerName::try_from(
-        node.sni
-            .as_deref()
-            .unwrap_or(node.server.as_str())
-            .to_string(),
-    )
-    .map_err(|_| anyhow!("invalid trojan server name"))?;
-    let stream = connector.connect(server_name, tcp).await?;
-    let password_hash = hex::encode(Sha224::digest(node.password.as_bytes()));
-    Ok(TrojanUdpTransport {
-        stream: Box::new(stream),
-        password_hash,
-        header_written: false,
-    })
-}
-
-async fn connect_via_shadowsocks(
-    node: &ProxyNodeConfig,
-    destination: &Destination,
-) -> Result<BoxedProxyStream> {
-    let method = parse_shadowsocks_cipher(node)?;
-    let server = build_shadowsocks_server_config(node, method)?;
-    let address = destination_to_shadowsocks_address(destination);
-    let context = ShadowsocksContext::new_shared(ServerType::Local);
-    let stream = ProxyClientStream::connect(context, &server, address).await?;
-    Ok(Box::new(stream))
-}
-
-fn build_tls_connector(node: &ProxyNodeConfig) -> Result<TlsConnector> {
+pub(crate) fn build_tls_connector_for_skip_verify(skip_cert_verify: bool) -> Result<TlsConnector> {
+    ensure_rustls_crypto_provider();
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let config = if node.skip_cert_verify {
+    let config = if skip_cert_verify {
         let verifier = WebPkiServerVerifier::builder(Arc::new(roots.clone())).build()?;
         ClientConfig::builder()
             .dangerous()
@@ -1295,6 +1496,12 @@ fn build_tls_connector(node: &ProxyNodeConfig) -> Result<TlsConnector> {
             .with_no_client_auth()
     };
     Ok(TlsConnector::from(Arc::new(config)))
+}
+
+fn ensure_rustls_crypto_provider() {
+    RUSTLS_PROVIDER_INIT.call_once(|| {
+        let _ = ring::default_provider().install_default();
+    });
 }
 
 pub fn build_shadowsocks_server_config(
@@ -1322,7 +1529,7 @@ pub fn destination_to_shadowsocks_address(destination: &Destination) -> Shadowso
         .unwrap_or_else(|_| ShadowsocksAddress::from((destination.host.clone(), destination.port)))
 }
 
-fn format_socket_target(host: &str, port: u16) -> String {
+pub(crate) fn format_socket_target(host: &str, port: u16) -> String {
     if host.contains(':') && !host.starts_with('[') {
         format!("[{host}]:{port}")
     } else {
@@ -1340,7 +1547,7 @@ pub fn parse_shadowsocks_cipher(node: &ProxyNodeConfig) -> Result<CipherKind> {
         .map_err(|_| anyhow!("unsupported shadowsocks cipher {cipher}"))
 }
 
-fn build_trojan_request(password_hash: &str, command: u8, destination: &Destination) -> Vec<u8> {
+pub(crate) fn build_trojan_request(password_hash: &str, command: u8, destination: &Destination) -> Vec<u8> {
     let mut request = Vec::with_capacity(80 + destination.host.len());
     request.extend_from_slice(password_hash.as_bytes());
     request.extend_from_slice(b"\r\n");
@@ -1439,7 +1646,7 @@ where
     Ok((destination, payload))
 }
 
-fn encode_socks_addr(destination: &Destination) -> Vec<u8> {
+pub(crate) fn encode_socks_addr(destination: &Destination) -> Vec<u8> {
     if let Ok(ip) = destination.host.parse::<IpAddr>() {
         match ip {
             IpAddr::V4(ip) => {
@@ -1567,32 +1774,22 @@ pub fn dns_ttl_seconds(packet: &[u8]) -> Option<u64> {
 pub async fn relay_tcp_streams(
     state: &EngineState,
     session_id: Uuid,
-    route_decision: &str,
-    upstream_mode: &str,
+    route_labels: &RouteLabels,
     stream: &mut TcpStream,
     outbound: &mut BoxedProxyStream,
     protocol: &str,
 ) -> Result<()> {
     let (from_client, from_upstream) = copy_bidirectional(stream, outbound).await?;
-    state.metrics.record_flow_bytes(
-        protocol,
-        "ingress",
-        route_decision,
-        upstream_mode,
-        from_client,
-    );
-    state.metrics.record_flow_bytes(
-        protocol,
-        "egress",
-        route_decision,
-        upstream_mode,
-        from_upstream,
-    );
+    state
+        .metrics
+        .record_flow_bytes(protocol, "ingress", route_labels, from_client);
+    state
+        .metrics
+        .record_flow_bytes(protocol, "egress", route_labels, from_upstream);
     state.metrics.record_pipeline(
         PipelineStage::EgressTx,
         protocol,
-        route_decision,
-        upstream_mode,
+        route_labels,
         from_upstream,
         0.1,
         None,
@@ -1604,14 +1801,12 @@ pub async fn relay_tcp_streams(
 pub fn record_tcp_connect_start(
     state: &EngineState,
     protocol: &str,
-    route_decision: &str,
-    upstream_mode: &str,
+    route_labels: &RouteLabels,
 ) {
     state.metrics.record_pipeline(
         PipelineStage::IngressRx,
         protocol,
-        route_decision,
-        upstream_mode,
+        route_labels,
         0,
         0.1,
         None,
@@ -1619,8 +1814,7 @@ pub fn record_tcp_connect_start(
     state.metrics.record_pipeline(
         PipelineStage::Classify,
         protocol,
-        route_decision,
-        upstream_mode,
+        route_labels,
         0,
         0.1,
         None,
@@ -1628,8 +1822,7 @@ pub fn record_tcp_connect_start(
     state.metrics.record_pipeline(
         PipelineStage::RouteMatch,
         protocol,
-        route_decision,
-        upstream_mode,
+        route_labels,
         0,
         0.1,
         None,
@@ -1637,7 +1830,7 @@ pub fn record_tcp_connect_start(
 }
 
 pub fn mark_connected(state: &EngineState, session_id: Uuid) {
-    let mut registry = state.sessions.lock().expect("session registry lock");
+    let mut registry = state.sessions.lock();
     registry.set_state(session_id, SessionState::Connected);
     registry.set_state(session_id, SessionState::Active);
     state
@@ -1646,30 +1839,25 @@ pub fn mark_connected(state: &EngineState, session_id: Uuid) {
 }
 
 pub fn cache_dns_response(
-    cache: &Arc<Mutex<HashMap<String, CachedDnsResponse>>>,
+    cache: &Cache<String, CachedDnsResponse>,
     key: String,
     response: Vec<u8>,
     ttl_seconds: u64,
 ) {
-    cache.lock().expect("dns cache lock").insert(
+    cache.insert(
         key,
         CachedDnsResponse {
             response,
-            expires_at: Instant::now() + Duration::from_secs(ttl_seconds.max(1)),
+            ttl: Duration::from_secs(ttl_seconds.max(1)),
         },
     );
 }
 
 pub fn fetch_cached_dns_response(
-    cache: &Arc<Mutex<HashMap<String, CachedDnsResponse>>>,
+    cache: &Cache<String, CachedDnsResponse>,
     key: &str,
 ) -> Option<CachedDnsResponse> {
-    cache
-        .lock()
-        .expect("dns cache lock")
-        .get(key)
-        .filter(|entry| entry.expires_at > Instant::now())
-        .cloned()
+    cache.get(key)
 }
 
 pub fn log_startup(state: &EngineState) {
@@ -1729,8 +1917,50 @@ mod tests {
     }
 
     #[test]
+    fn normalized_config_rejects_missing_ss_cipher() {
+        let config = CoreConfig {
+            upstream: UpstreamConfig {
+                mode: "ss".to_string(),
+                address: None,
+                node: Some(ProxyNodeConfig {
+                    protocol: "ss".to_string(),
+                    server: "127.0.0.1".to_string(),
+                    port: 8388,
+                    password: "secret".to_string(),
+                    cipher: None,
+                    sni: None,
+                    skip_cert_verify: false,
+                }),
+            },
+            ..CoreConfig::default()
+        };
+        assert!(NormalizedConfig::try_from(&config).is_err());
+    }
+
+    #[test]
+    fn normalized_config_compiles_routes() {
+        let config = CoreConfig {
+            routes: vec![RouteRule {
+                action: "direct".to_string(),
+                r#match: "protocol=tcp,domain_suffix=example.com,port=443".to_string(),
+            }],
+            ..CoreConfig::default()
+        };
+        let normalized = NormalizedConfig::try_from(&config).expect("normalized config");
+        assert_eq!(normalized.compiled_routes.len(), 1);
+        assert!(compiled_route_rule_matches(
+            &normalized.compiled_routes[0],
+            &Destination {
+                host: "api.example.com".to_string(),
+                port: 443,
+            },
+            "tcp"
+        ));
+    }
+
+    #[test]
     fn dns_cache_roundtrip() {
-        let cache = Arc::new(Mutex::new(HashMap::new()));
+        let cache = RuntimeSubstrate::build_dns_cache();
         cache_dns_response(&cache, "example".into(), vec![1, 2, 3], 30);
         let cached = fetch_cached_dns_response(&cache, "example").expect("cached");
         assert_eq!(cached.response, vec![1, 2, 3]);
@@ -1879,8 +2109,8 @@ mod tests {
             },
             "tcp",
         );
-        assert_eq!(direct.route_decision, "direct");
-        assert_eq!(direct.upstream_mode, "direct");
+        assert_eq!(direct.route_labels.route_decision, "direct");
+        assert_eq!(direct.route_labels.upstream_mode, "direct");
 
         let reject = state.resolve_route(
             &Destination {
@@ -1889,8 +2119,8 @@ mod tests {
             },
             "tcp",
         );
-        assert_eq!(reject.route_decision, "reject");
-        assert_eq!(reject.upstream_mode, "reject");
+        assert_eq!(reject.route_labels.route_decision, "reject");
+        assert_eq!(reject.route_labels.upstream_mode, "reject");
 
         let proxy = state.resolve_route(
             &Destination {
@@ -1899,8 +2129,8 @@ mod tests {
             },
             "tcp",
         );
-        assert_eq!(proxy.route_decision, "proxy");
-        assert_eq!(proxy.upstream_mode, "trojan");
+        assert_eq!(proxy.route_labels.route_decision, "proxy");
+        assert_eq!(proxy.route_labels.upstream_mode, "trojan");
     }
 
     #[test]
@@ -1930,7 +2160,7 @@ mod tests {
             },
             "dns",
         );
-        assert_eq!(direct.route_decision, "direct");
+        assert_eq!(direct.route_labels.route_decision, "direct");
 
         let reject = state.resolve_route(
             &Destination {
@@ -1939,7 +2169,7 @@ mod tests {
             },
             "tcp",
         );
-        assert_eq!(reject.route_decision, "reject");
+        assert_eq!(reject.route_labels.route_decision, "reject");
 
         let proxy = state.resolve_route(
             &Destination {
@@ -1948,7 +2178,7 @@ mod tests {
             },
             "tcp",
         );
-        assert_eq!(proxy.route_decision, "proxy");
+        assert_eq!(proxy.route_labels.route_decision, "proxy");
     }
 
     #[test]

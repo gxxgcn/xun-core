@@ -1,11 +1,11 @@
 use anyhow::Result;
+use core_session::{RouteLabels, SessionMeta, TerminationReason};
 use prometheus::{
     Encoder, HistogramOpts, HistogramVec, IntCounterVec, IntGauge, Opts, Registry, TextEncoder,
 };
 use tracing_subscriber::{EnvFilter, fmt};
 
 use core_pipeline::PipelineStage;
-use core_session::TerminationReason;
 
 #[derive(Clone)]
 pub struct MetricsBundle {
@@ -14,6 +14,7 @@ pub struct MetricsBundle {
     pipeline_bytes: IntCounterVec,
     pipeline_drops: IntCounterVec,
     pipeline_latency: HistogramVec,
+    runtime_resource_events: IntCounterVec,
     session_events: IntCounterVec,
     session_active: IntGauge,
     flow_bytes: IntCounterVec,
@@ -55,6 +56,10 @@ impl MetricsBundle {
             Opts::new("session_events_total", "session lifecycle events"),
             &["event", "reason", "route_decision", "upstream_mode"],
         )?;
+        let runtime_resource_events = IntCounterVec::new(
+            Opts::new("runtime_resource_events_total", "runtime resource lifecycle and cache events"),
+            &["protocol", "resource", "event"],
+        )?;
         let session_active = IntGauge::new("session_active", "current active sessions")?;
         let flow_bytes = IntCounterVec::new(
             Opts::new("flow_bytes_total", "flow bytes by protocol and direction"),
@@ -65,6 +70,7 @@ impl MetricsBundle {
         registry.register(Box::new(pipeline_bytes.clone()))?;
         registry.register(Box::new(pipeline_drops.clone()))?;
         registry.register(Box::new(pipeline_latency.clone()))?;
+        registry.register(Box::new(runtime_resource_events.clone()))?;
         registry.register(Box::new(session_events.clone()))?;
         registry.register(Box::new(session_active.clone()))?;
         registry.register(Box::new(flow_bytes.clone()))?;
@@ -75,6 +81,7 @@ impl MetricsBundle {
             pipeline_bytes,
             pipeline_drops,
             pipeline_latency,
+            runtime_resource_events,
             session_events,
             session_active,
             flow_bytes,
@@ -85,44 +92,75 @@ impl MetricsBundle {
         &self,
         stage: PipelineStage,
         protocol: &str,
-        route_decision: &str,
-        upstream_mode: &str,
+        route_labels: &RouteLabels,
         bytes: u64,
         latency_ms: f64,
         reason: Option<&str>,
     ) {
         let stage = stage.as_str();
         self.pipeline_packets
-            .with_label_values(&[stage, protocol, route_decision, upstream_mode])
+            .with_label_values(&[
+                stage,
+                protocol,
+                &route_labels.route_decision,
+                &route_labels.upstream_mode,
+            ])
             .inc();
         self.pipeline_bytes
-            .with_label_values(&[stage, protocol, route_decision, upstream_mode])
+            .with_label_values(&[
+                stage,
+                protocol,
+                &route_labels.route_decision,
+                &route_labels.upstream_mode,
+            ])
             .inc_by(bytes);
         self.pipeline_latency
-            .with_label_values(&[stage, protocol, route_decision, upstream_mode])
+            .with_label_values(&[
+                stage,
+                protocol,
+                &route_labels.route_decision,
+                &route_labels.upstream_mode,
+            ])
             .observe(latency_ms);
 
         if let Some(reason) = reason {
             self.pipeline_drops
-                .with_label_values(&[stage, reason, protocol, route_decision, upstream_mode])
+                .with_label_values(&[
+                    stage,
+                    reason,
+                    protocol,
+                    &route_labels.route_decision,
+                    &route_labels.upstream_mode,
+                ])
                 .inc();
         }
     }
 
-    pub fn record_session_started(&self, route_decision: &str, upstream_mode: &str) {
+    pub fn record_session_started(&self, meta: &SessionMeta) {
         self.session_events
-            .with_label_values(&["started", "none", route_decision, upstream_mode])
+            .with_label_values(&[
+                "started",
+                "none",
+                &meta.route_labels.route_decision,
+                &meta.route_labels.upstream_mode,
+            ])
             .inc();
     }
 
-    pub fn record_session_closed(
-        &self,
-        reason: TerminationReason,
-        route_decision: &str,
-        upstream_mode: &str,
-    ) {
+    pub fn record_runtime_resource(&self, protocol: &str, resource: &str, event: &str) {
+        self.runtime_resource_events
+            .with_label_values(&[protocol, resource, event])
+            .inc();
+    }
+
+    pub fn record_session_closed(&self, reason: TerminationReason, route_labels: &RouteLabels) {
         self.session_events
-            .with_label_values(&["closed", reason.as_str(), route_decision, upstream_mode])
+            .with_label_values(&[
+                "closed",
+                reason.as_str(),
+                &route_labels.route_decision,
+                &route_labels.upstream_mode,
+            ])
             .inc();
     }
 
@@ -134,12 +172,16 @@ impl MetricsBundle {
         &self,
         protocol: &str,
         direction: &str,
-        route_decision: &str,
-        upstream_mode: &str,
+        route_labels: &RouteLabels,
         bytes: u64,
     ) {
         self.flow_bytes
-            .with_label_values(&[protocol, direction, route_decision, upstream_mode])
+            .with_label_values(&[
+                protocol,
+                direction,
+                &route_labels.route_decision,
+                &route_labels.upstream_mode,
+            ])
             .inc_by(bytes);
     }
 

@@ -1,0 +1,17 @@
+[package]
+name = "xun-kernel-ffi"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+anyhow.workspace = true
+parking_lot.workspace = true
+rustls.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+core-engine = { path = "../core-engine" }
+core-observability = { path = "../core-observability" }

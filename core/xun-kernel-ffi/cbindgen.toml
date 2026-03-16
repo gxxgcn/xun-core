@@ -1,0 +1,42 @@
+language = "C"
+include_guard = "XUN_KERNEL_FFI_H"
+pragma_once = true
+documentation = true
+usize_is_size_t = true
+
+[parse]
+parse_deps = false
+
+[export]
+include = [
+  "xun_optional_bool_t",
+  "xun_optional_u64_t",
+  "xun_listener_config_t",
+  "xun_tun_config_t",
+  "xun_proxy_node_config_t",
+  "xun_upstream_config_t",
+  "xun_dns_server_config_t",
+  "xun_dns_policy_config_t",
+  "xun_dns_rule_config_t",
+  "xun_dns_fake_ip_config_t",
+  "xun_dns_config_t",
+  "xun_route_rule_t",
+  "xun_experiment_tags_t",
+  "xun_core_config_t",
+  "xun_kernel_handle_t",
+  "xun_kernel_create",
+  "xun_kernel_start",
+  "xun_kernel_stop",
+  "xun_kernel_destroy",
+  "xun_kernel_last_error_message",
+  "xun_kernel_set_packet_callback",
+  "xun_kernel_set_event_callback",
+  "xun_kernel_write_packets",
+  "xun_kernel_read_packets",
+  "XUN_KERNEL_OK",
+  "XUN_KERNEL_ERROR_INVALID_ARGUMENT",
+  "XUN_KERNEL_ERROR_INVALID_STATE",
+  "XUN_KERNEL_ERROR_CONFIG",
+  "XUN_KERNEL_ERROR_INTERNAL",
+  "XUN_KERNEL_ERROR_UNSUPPORTED",
+]

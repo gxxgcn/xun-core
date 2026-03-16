@@ -25,8 +25,10 @@ This index maps each scenario family to the capability it is supposed to validat
 | --- | --- | --- |
 | `lab_ss_tcp_echo` | SS TCP relay correctness | Kernel/protocol wiring is the primary suspect when this fails. |
 | `lab_ss_udp_echo` | SS UDP relay correctness | Use to isolate UDP framing and return-path issues. |
+| `lab_ss_udp_echo_streaming` | SS UDP reuse and higher-rate steady throughput | Read `runtime_resource_events_total` for `udp_transport_pool` and direct resolver cache alongside throughput. |
 | `lab_trojan_tcp_echo` | Trojan TCP relay correctness | Use to isolate Trojan connect and relay behavior. |
 | `lab_trojan_udp_echo` | Trojan UDP framing and return path | Use to isolate Trojan UDP state and timeouts. |
+| `lab_trojan_udp_echo_streaming` | Trojan UDP associate reuse and higher-rate steady throughput | Use to judge whether UDP associate reuse lowers churn before moving to real-node workloads. |
 
 ## Real-Node Baseline Scenarios
 

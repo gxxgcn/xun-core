@@ -39,13 +39,43 @@ impl TerminationReason {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouteLabels {
+    pub route_decision: String,
+    pub upstream_mode: String,
+}
+
+impl RouteLabels {
+    pub fn new(
+        route_decision: impl Into<String>,
+        upstream_mode: impl Into<String>,
+    ) -> Self {
+        Self {
+            route_decision: route_decision.into(),
+            upstream_mode: upstream_mode.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionMeta {
+    pub client_peer: String,
+    pub requested_target: String,
+    pub effective_target: String,
+    pub ingress_kind: String,
+    pub protocol: String,
+    pub route_labels: RouteLabels,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionRecord {
     pub id: Uuid,
+    pub client_peer: String,
+    pub requested_target: String,
+    pub effective_target: String,
+    pub ingress_kind: String,
     pub protocol: String,
-    pub target: String,
-    pub route_decision: String,
-    pub upstream: String,
+    pub route_labels: RouteLabels,
     pub state: SessionState,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -65,20 +95,16 @@ pub struct SessionSnapshot {
 }
 
 impl SessionRegistry {
-    pub fn start_session(
-        &mut self,
-        protocol: impl Into<String>,
-        target: impl Into<String>,
-        route_decision: impl Into<String>,
-        upstream: impl Into<String>,
-    ) -> Uuid {
+    pub fn start_session(&mut self, meta: SessionMeta) -> Uuid {
         let now = Utc::now();
         let record = SessionRecord {
             id: Uuid::new_v4(),
-            protocol: protocol.into(),
-            target: target.into(),
-            route_decision: route_decision.into(),
-            upstream: upstream.into(),
+            client_peer: meta.client_peer,
+            requested_target: meta.requested_target,
+            effective_target: meta.effective_target,
+            ingress_kind: meta.ingress_kind,
+            protocol: meta.protocol,
+            route_labels: meta.route_labels,
             state: SessionState::New,
             created_at: now,
             updated_at: now,
@@ -106,10 +132,8 @@ impl SessionRegistry {
         removed
     }
 
-    pub fn labels_for(&self, id: Uuid) -> Option<(String, String)> {
-        self.active
-            .get(&id)
-            .map(|record| (record.route_decision.clone(), record.upstream.clone()))
+    pub fn labels_for(&self, id: Uuid) -> Option<RouteLabels> {
+        self.active.get(&id).map(|record| record.route_labels.clone())
     }
 
     pub fn snapshot(&self) -> SessionSnapshot {
@@ -128,12 +152,24 @@ mod tests {
     #[test]
     fn registry_tracks_active_and_closed_sessions() {
         let mut registry = SessionRegistry::default();
-        let id = registry.start_session("tcp", "127.0.0.1:9001", "proxy", "direct");
+        let id = registry.start_session(SessionMeta {
+            client_peer: "127.0.0.1:1234".to_string(),
+            requested_target: "127.0.0.1:9001".to_string(),
+            effective_target: "127.0.0.1:9001".to_string(),
+            ingress_kind: "socks_tcp".to_string(),
+            protocol: "tcp".to_string(),
+            route_labels: RouteLabels::new("proxy", "direct"),
+        });
         assert_eq!(registry.snapshot().active_sessions, 1);
         assert!(registry.set_state(id, SessionState::Active));
         assert!(registry.finish_session(id));
         let snapshot = registry.snapshot();
         assert_eq!(snapshot.active_sessions, 0);
         assert_eq!(snapshot.closed_sessions, 1);
+        assert_eq!(
+            registry.labels_for(id),
+            None,
+            "finished sessions should not be addressable"
+        );
     }
 }
